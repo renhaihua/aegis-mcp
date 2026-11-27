@@ -1,0 +1,66 @@
+# ============================================================================
+# AegisMCP 单机编排（Docker Compose）
+#
+# 默认只启动 aegis-server（Web :8080 + MCP 网关 :9090）。
+# aegis-agent 节点执行器默认隐藏，需显式启用 profile：
+#   docker compose up -d --build
+#   docker compose --profile agent up -d
+#
+# 镜像名/标签默认 aegis-mcp:latest，可按需修改；
+# 如需离线加载本地镜像，将 image 改为本地已导入的 tag 并去掉 build 配置。
+# ============================================================================
+
+services:
+  aegis-server:
+    image: aegis-mcp:latest            # 镜像名/标签可自行修改
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: aegis-server
+    restart: unless-stopped
+    ports:
+      - "8080:8080"                    # Web 控制台 + REST API
+      - "9090:9090"                    # 统一 MCP 网关：/mcp、/sse、/message
+    environment:
+      - GIN_MODE=release
+      - TZ=Asia/Shanghai
+    volumes:
+      # SQLite 数据库与构建产物持久化
+      - aegis-data:/var/lib/aegis
+      # 配置模板挂载（生产环境请替换为自定义 aegis.yaml）
+      - ./deploy/aegis.yaml:/etc/aegis/aegis.yaml:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  # ---------------------------------------------------------------------------
+  # 可选：aegis-agent 节点执行器（默认不启动，通过 --profile agent 启用）
+  # 注意：agent 运行状态（agent.state.json、artifacts/）写入配置同目录 /etc/aegis。
+  # 这里以只读方式挂载配置模板，运行状态保存在容器文件系统内；
+  # 如需持久化 agent 状态，可将宿主机目录以可写方式挂载到 /etc/aegis，
+  # 或直接使用 deploy/install.sh 以 systemd 方式部署 agent。
+  # ---------------------------------------------------------------------------
+  aegis-agent:
+    image: aegis-mcp:latest            # 镜像名/标签可自行修改
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["agent"]
+    container_name: aegis-agent
+    restart: unless-stopped
+    ports:
+      - "9100:9100"                    # 节点执行器 REST 端口
+    environment:
+      - TZ=Asia/Shanghai
+    volumes:
+      - aegis-agent-data:/var/lib/aegis
+      - ./deploy/aegis-agent.yaml:/etc/aegis/aegis-agent.yaml:ro
+    entrypoint: ["/opt/aegis/aegis-agent"]
+    command: ["-config", "/etc/aegis/aegis-agent.yaml"]
+
+volumes:
+  aegis-data:
+  aegis-agent-data:

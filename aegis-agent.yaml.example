@@ -1,0 +1,25 @@
+# AegisMCP Agent 最小启动配置
+agent:
+  port: 9100
+  token: "change-me-strong-agent-token"
+
+security:
+  allowed_paths:
+    - /opt/app
+    - /var/log/app
+  allowed_commands:
+    - "systemctl"
+    - "java -jar"
+    - "tail"
+    - "grep"
+    - "cat"
+    - "ls"
+    - "ps"
+  blocked_commands:
+    - "rm -rf /"
+    - "mkfs"
+    - "dd if="
+
+upload:
+  max_size_mb: 200
+  chunk_max_mb: 32

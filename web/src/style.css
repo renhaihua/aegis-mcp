@@ -1,0 +1,65 @@
+@import "tailwindcss";
+
+/* Solid opaque overlays for Naive UI modals, drawers, and dropdowns */
+html.dark .n-modal.n-card,
+html.dark .n-drawer,
+html.dark .n-base-select-menu,
+html.dark .n-popover {
+  background-color: #0f172a !important;
+  opacity: 1 !important;
+}
+.n-drawer {
+  max-width: calc(100vw - 24px) !important;
+}
+
+/* Clean dark-mode scrollbar */
+html.dark ::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+html.dark ::-webkit-scrollbar-track {
+  background: #020617;
+}
+html.dark ::-webkit-scrollbar-thumb {
+  background: #334155;
+  border-radius: 9999px;
+}
+
+/* Light-theme surface overrides when html.light is active */
+html.light body {
+  background-color: #f8fafc !important;
+  color: #0f172a !important;
+}
+html.light .bg-slate-950,
+html.light .bg-slate-950\/80 {
+  background-color: #f8fafc !important;
+}
+html.light .bg-slate-900,
+html.light .bg-slate-900\/90,
+html.light .bg-slate-900\/80,
+html.light .bg-slate-900\/70,
+html.light .bg-slate-900\/60 {
+  background-color: #ffffff !important;
+}
+html.light .bg-slate-800,
+html.light .bg-slate-800\/90 {
+  background-color: #e2e8f0 !important;
+}
+html.light .border-slate-800,
+html.light .border-slate-800\/80,
+html.light .divide-slate-800\/70 > :not(:last-child) {
+  border-color: #e2e8f0 !important;
+}
+html.light .text-slate-100,
+html.light .text-slate-200 {
+  color: #0f172a !important;
+}
+html.light .text-slate-300 {
+  color: #334155 !important;
+}
+html.light .text-slate-400 {
+  color: #475569 !important;
+}
+html.light .text-slate-500 {
+  color: #64748b !important;
+}

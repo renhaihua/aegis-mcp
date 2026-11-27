@@ -1,0 +1,705 @@
+<template>
+  <div class="space-y-5">
+    <div>
+      <h2 class="text-base font-semibold text-slate-100">交付与节点（Built-in Ops Runtime）</h2>
+      <p class="text-xs text-slate-400 mt-0.5">
+        管理 Agent 执行节点、代码仓库、构建部署流水线（含健康门禁与失败自动抓日志）以及制品归档与一键回滚。
+      </p>
+    </div>
+
+    <n-tabs v-model:value="activeTab" type="line" animated>
+      <!-- Tab 1: 节点管理 -->
+      <n-tab-pane name="nodes" tab="Agent 节点">
+        <div class="space-y-4 pt-2">
+          <div class="flex justify-end gap-2">
+            <n-button size="small" secondary :loading="batchChecking" @click="handleBatchCheck">批量探活</n-button>
+            <n-button size="small" type="primary" @click="openCreateNode">+ 添加节点</n-button>
+          </div>
+          <div class="rounded-xl bg-slate-900/70 border border-slate-800 overflow-hidden">
+            <div v-if="loadingNodes" class="p-8 text-center text-sm text-slate-400">正在加载节点...</div>
+            <div v-else-if="nodes.length === 0" class="p-8 text-center text-sm text-slate-400">暂无已纳管 Agent 节点</div>
+            <div v-else class="overflow-x-auto">
+              <table class="w-full text-left text-sm">
+                <thead class="bg-slate-900/90 border-b border-slate-800 text-xs text-slate-400">
+                  <tr>
+                    <th class="px-4 py-3 font-medium whitespace-nowrap">节点名称</th>
+                    <th class="px-4 py-3 font-medium whitespace-nowrap">地址</th>
+                    <th class="px-4 py-3 font-medium whitespace-nowrap">环境 / 分组</th>
+                    <th class="px-4 py-3 font-medium whitespace-nowrap">状态</th>
+                    <th class="px-4 py-3 font-medium whitespace-nowrap">Agent 版本</th>
+                    <th class="px-4 py-3 font-medium whitespace-nowrap text-right">操作</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-800/70">
+                  <tr v-for="node in nodes" :key="node.id" class="hover:bg-slate-800/30">
+                    <td class="px-4 py-3 font-medium text-slate-100">{{ node.name }}</td>
+                    <td class="px-4 py-3 font-mono text-xs text-slate-300">{{ node.tls ? 'https' : 'http' }}://{{ node.host }}:{{ node.port }}</td>
+                    <td class="px-4 py-3">
+                      <n-tag size="small" :bordered="false" :type="envTagType(node.environment)">{{ node.environment }}</n-tag>
+                      <span v-if="node.group_name" class="ml-2 text-xs text-slate-400">{{ node.group_name }}</span>
+                    </td>
+                    <td class="px-4 py-3">
+                      <n-tag size="small" :bordered="false" :type="node.status === 'online' ? 'success' : node.status === 'offline' ? 'error' : 'default'">
+                        {{ node.status }}
+                      </n-tag>
+                    </td>
+                    <td class="px-4 py-3 font-mono text-xs text-slate-400">{{ node.agent_version || '-' }}</td>
+                    <td class="px-4 py-3 text-right space-x-1.5 whitespace-nowrap">
+                      <n-button size="tiny" secondary :loading="checkingNodeId === node.id" @click="handleCheckHealth(node)">探活</n-button>
+                      <n-button size="tiny" secondary @click="handleProbeCaps(node)">能力</n-button>
+                      <n-button size="tiny" type="info" secondary @click="openConfigModal(node)">策略下发</n-button>
+                      <n-button size="tiny" type="error" quaternary @click="handleDeleteNode(node)">删除</n-button>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </n-tab-pane>
+
+      <!-- Tab 2: 代码仓库 -->
+      <n-tab-pane name="repos" tab="代码仓库">
+        <div class="space-y-4 pt-2">
+          <div class="flex justify-end">
+            <n-button size="small" type="primary" @click="openCreateRepo">+ 添加仓库</n-button>
+          </div>
+          <div class="rounded-xl bg-slate-900/70 border border-slate-800 overflow-hidden">
+            <div v-if="repos.length === 0" class="p-8 text-center text-sm text-slate-400">暂无代码仓库，请点击「添加仓库」配置构建源。</div>
+            <div v-else class="overflow-x-auto">
+              <table class="w-full text-left text-sm">
+                <thead class="bg-slate-900/90 border-b border-slate-800 text-xs text-slate-400">
+                  <tr>
+                    <th class="px-4 py-3 font-medium whitespace-nowrap">名称</th>
+                    <th class="px-4 py-3 font-medium whitespace-nowrap">本地路径</th>
+                    <th class="px-4 py-3 font-medium whitespace-nowrap">构建类型 / 分支</th>
+                    <th class="px-4 py-3 font-medium whitespace-nowrap">制品路径</th>
+                    <th class="px-4 py-3 font-medium whitespace-nowrap text-right">操作</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-800/70">
+                  <tr v-for="r in repos" :key="r.id" class="hover:bg-slate-800/30">
+                    <td class="px-4 py-3 font-medium text-slate-100">{{ r.name }}</td>
+                    <td class="px-4 py-3 font-mono text-xs text-slate-300">{{ r.local_path }}</td>
+                    <td class="px-4 py-3">
+                      <n-tag size="small" type="info" :bordered="false">{{ r.build_type }}</n-tag>
+                      <span class="ml-2 font-mono text-xs text-slate-400">{{ r.default_branch }}</span>
+                    </td>
+                    <td class="px-4 py-3 font-mono text-xs text-slate-400">{{ r.artifact_pattern || '-' }}</td>
+                    <td class="px-4 py-3 text-right space-x-1.5 whitespace-nowrap">
+                      <n-button size="tiny" secondary @click="pullRepo(r)">拉取</n-button>
+                      <n-button size="tiny" type="error" quaternary @click="deleteRepo(r)">删除</n-button>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </n-tab-pane>
+
+      <!-- Tab 3: 部署流水线 -->
+      <n-tab-pane name="pipelines" tab="部署流水线">
+        <div class="space-y-4 pt-2">
+          <div class="flex justify-end">
+            <n-button size="small" type="primary" @click="openCreatePipeline">+ 新建流水线</n-button>
+          </div>
+          <div class="rounded-xl bg-slate-900/70 border border-slate-800 overflow-hidden">
+            <div v-if="pipelines.length === 0" class="p-8 text-center text-sm text-slate-400">暂无流水线，点击「新建流水线」配置构建、上传、重启与健康门禁。</div>
+            <div v-else class="overflow-x-auto">
+              <table class="w-full text-left text-sm">
+                <thead class="bg-slate-900/90 border-b border-slate-800 text-xs text-slate-400">
+                  <tr>
+                    <th class="px-4 py-3 font-medium whitespace-nowrap">名称</th>
+                    <th class="px-4 py-3 font-medium whitespace-nowrap">环境</th>
+                    <th class="px-4 py-3 font-medium whitespace-nowrap">部署路径 / 日志路径</th>
+                    <th class="px-4 py-3 font-medium whitespace-nowrap">制品保留</th>
+                    <th class="px-4 py-3 font-medium whitespace-nowrap text-right">操作</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-800/70">
+                  <tr v-for="pl in pipelines" :key="pl.id" class="hover:bg-slate-800/30">
+                    <td class="px-4 py-3 font-medium text-slate-100">{{ pl.name }}</td>
+                    <td class="px-4 py-3">
+                      <n-tag size="small" :bordered="false" :type="envTagType(pl.environment)">{{ pl.environment }}</n-tag>
+                    </td>
+                    <td class="px-4 py-3 font-mono text-xs text-slate-400">
+                      <div>{{ pl.deploy_path || '-' }}</div>
+                      <div v-if="pl.log_path" class="text-[11px] text-sky-400">日志: {{ pl.log_path }}</div>
+                    </td>
+                    <td class="px-4 py-3 text-xs text-slate-300">保留 {{ pl.artifact_retention }} 版</td>
+                    <td class="px-4 py-3 text-right space-x-1.5 whitespace-nowrap">
+                      <n-button size="tiny" type="primary" secondary :loading="runningPipelineId === pl.id" @click="runPipeline(pl)">立即发布</n-button>
+                      <n-button size="tiny" type="warning" secondary @click="openArtifactsModal(pl)">制品与回滚</n-button>
+                      <n-button size="tiny" type="error" quaternary @click="deletePipeline(pl)">删除</n-button>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </n-tab-pane>
+
+      <!-- Tab 4: 部署历史 -->
+      <n-tab-pane name="histories" tab="部署历史与自诊断">
+        <div class="space-y-4 pt-2">
+          <div class="flex justify-end">
+            <n-button size="small" secondary @click="fetchHistories">刷新历史</n-button>
+          </div>
+          <div class="rounded-xl bg-slate-900/70 border border-slate-800 overflow-hidden">
+            <div v-if="histories.length === 0" class="p-8 text-center text-sm text-slate-400">暂无部署记录</div>
+            <div v-else class="overflow-x-auto">
+              <table class="w-full text-left text-xs">
+                <thead class="bg-slate-900/90 border-b border-slate-800 text-slate-400">
+                  <tr>
+                    <th class="px-4 py-3 font-medium whitespace-nowrap">ID</th>
+                    <th class="px-4 py-3 font-medium whitespace-nowrap">流水线 ID</th>
+                    <th class="px-4 py-3 font-medium whitespace-nowrap">触发方式 / 操作人</th>
+                    <th class="px-4 py-3 font-medium whitespace-nowrap">状态</th>
+                    <th class="px-4 py-3 font-medium whitespace-nowrap">开始时间</th>
+                    <th class="px-4 py-3 font-medium whitespace-nowrap text-right">操作</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-800/70">
+                  <tr v-for="h in histories" :key="h.id" class="hover:bg-slate-800/30">
+                    <td class="px-4 py-2.5 font-mono text-slate-200">#{{ h.id }}</td>
+                    <td class="px-4 py-2.5 font-mono text-slate-300">Pipeline #{{ h.pipeline_id }}</td>
+                    <td class="px-4 py-2.5 text-slate-300">{{ h.trigger_type }} · {{ h.actor_name || '-' }}</td>
+                    <td class="px-4 py-2.5">
+                      <n-tag size="tiny" :bordered="false" :type="h.status === 'success' ? 'success' : h.status === 'failed' ? 'error' : 'warning'">
+                        {{ h.status }}
+                      </n-tag>
+                    </td>
+                    <td class="px-4 py-2.5 text-slate-400">{{ formatTime(h.started_at) }}</td>
+                    <td class="px-4 py-2.5 text-right space-x-1.5 whitespace-nowrap">
+                      <n-button v-if="h.status === 'paused'" size="tiny" type="primary" secondary @click="continueBatch(h)">续跑下一批</n-button>
+                      <n-button size="tiny" type="info" quaternary @click="openHistoryDetail(h)">日志与诊断</n-button>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </n-tab-pane>
+    </n-tabs>
+
+    <!-- 添加节点 Modal -->
+    <n-modal v-model:show="showCreateNode" preset="card" title="添加 Aegis Agent 节点" style="width: 480px">
+      <div class="space-y-3">
+        <div>
+          <label class="block text-xs text-slate-300 mb-1">节点名称</label>
+          <n-input v-model:value="nodeForm.name" placeholder="例如 local-dev-01" />
+        </div>
+        <div class="grid grid-cols-3 gap-3">
+          <div class="col-span-2">
+            <label class="block text-xs text-slate-300 mb-1">主机地址</label>
+            <n-input v-model:value="nodeForm.host" placeholder="127.0.0.1" />
+          </div>
+          <div>
+            <label class="block text-xs text-slate-300 mb-1">端口</label>
+            <n-input-number v-model:value="nodeForm.port" :min="1" :max="65535" class="w-full" />
+          </div>
+        </div>
+        <div class="grid grid-cols-2 gap-3">
+          <div>
+            <label class="block text-xs text-slate-300 mb-1">环境</label>
+            <n-select v-model:value="nodeForm.environment" :options="envOptions" />
+          </div>
+          <div>
+            <label class="block text-xs text-slate-300 mb-1">分组</label>
+            <n-input v-model:value="nodeForm.group_name" placeholder="default" />
+          </div>
+        </div>
+        <div>
+          <label class="block text-xs text-slate-300 mb-1">Agent Token</label>
+          <n-input v-model:value="nodeForm.token" type="password" show-password-on="click" placeholder="与 aegis-agent.yaml 中一致" />
+        </div>
+      </div>
+      <template #footer>
+        <div class="flex justify-end gap-2">
+          <n-button @click="showCreateNode = false">取消</n-button>
+          <n-button type="primary" :loading="submitting" @click="handleCreateNode">保存节点</n-button>
+        </div>
+      </template>
+    </n-modal>
+
+    <!-- 节点安全策略 Modal -->
+    <n-modal v-model:show="showConfig" preset="card" :title="`节点运行时安全策略 · ${activeNode?.name || ''}`" style="width: 560px">
+      <div v-if="loadingConfig" class="py-6 text-center text-sm text-slate-400">正在读取 Agent 当前策略...</div>
+      <div v-else class="space-y-4">
+        <div>
+          <label class="block text-xs text-slate-300 mb-1">允许访问路径（每行一个）</label>
+          <n-input v-model:value="configForm.allowedPathsText" type="textarea" :rows="3" />
+        </div>
+        <div>
+          <label class="block text-xs text-slate-300 mb-1">允许执行命令白名单（每行一个）</label>
+          <n-input v-model:value="configForm.allowedCommandsText" type="textarea" :rows="3" />
+        </div>
+        <div>
+          <label class="block text-xs text-slate-300 mb-1">禁止执行命令黑名单（每行一个）</label>
+          <n-input v-model:value="configForm.blockedCommandsText" type="textarea" :rows="2" />
+        </div>
+      </div>
+      <template #footer>
+        <div class="flex justify-end gap-2">
+          <n-button @click="showConfig = false">取消</n-button>
+          <n-button type="primary" :loading="savingConfig" @click="handleSaveConfig">热下发到 Agent</n-button>
+        </div>
+      </template>
+    </n-modal>
+
+    <!-- 能力探测 Modal -->
+    <n-modal v-model:show="showCaps" preset="card" :title="`节点能力检测 · ${activeNode?.name || ''}`" style="width: 440px">
+      <div v-if="capsData" class="space-y-2 text-xs font-mono">
+        <div v-for="(val, key) in capsData" :key="key" class="flex items-center justify-between py-1.5 border-b border-slate-800/70">
+          <span class="text-slate-400">{{ key }}</span>
+          <n-tag size="small" :bordered="false" :type="val === true ? 'success' : val === false ? 'warning' : 'info'">{{ String(val) }}</n-tag>
+        </div>
+      </div>
+    </n-modal>
+
+    <!-- 添加仓库 Modal -->
+    <n-modal v-model:show="showCreateRepo" preset="card" title="添加代码仓库" style="width: 540px">
+      <div class="space-y-3">
+        <div class="grid grid-cols-2 gap-3">
+          <div>
+            <label class="block text-xs text-slate-300 mb-1">仓库名称</label>
+            <n-input v-model:value="repoForm.name" placeholder="orders-service" />
+          </div>
+          <div>
+            <label class="block text-xs text-slate-300 mb-1">构建类型</label>
+            <n-select v-model:value="repoForm.build_type" :options="buildTypeOptions" />
+          </div>
+        </div>
+        <div>
+          <label class="block text-xs text-slate-300 mb-1">本地代码路径</label>
+          <n-input v-model:value="repoForm.local_path" placeholder="/opt/repos/orders-service" />
+        </div>
+        <div class="grid grid-cols-2 gap-3">
+          <div>
+            <label class="block text-xs text-slate-300 mb-1">默认分支</label>
+            <n-input v-model:value="repoForm.default_branch" placeholder="main" />
+          </div>
+          <div>
+            <label class="block text-xs text-slate-300 mb-1">制品相对路径 / Glob</label>
+            <n-input v-model:value="repoForm.artifact_pattern" placeholder="target/*.jar 或 dist/app" />
+          </div>
+        </div>
+        <div>
+          <label class="block text-xs text-slate-300 mb-1">构建命令</label>
+          <n-input v-model:value="repoForm.build_command" placeholder="mvn clean package -DskipTests 或 go build -o dist/app ." />
+        </div>
+      </div>
+      <template #footer>
+        <div class="flex justify-end gap-2">
+          <n-button @click="showCreateRepo = false">取消</n-button>
+          <n-button type="primary" :loading="submitting" @click="handleCreateRepo">保存仓库</n-button>
+        </div>
+      </template>
+    </n-modal>
+
+    <!-- 新建流水线 Modal -->
+    <n-modal v-model:show="showCreatePipeline" preset="card" title="新建部署流水线" style="width: 580px">
+      <div class="space-y-3">
+        <div class="grid grid-cols-2 gap-3">
+          <div>
+            <label class="block text-xs text-slate-300 mb-1">流水线名称</label>
+            <n-input v-model:value="pipelineForm.name" placeholder="orders-test-deploy" />
+          </div>
+          <div>
+            <label class="block text-xs text-slate-300 mb-1">环境</label>
+            <n-select v-model:value="pipelineForm.environment" :options="envOptions" />
+          </div>
+        </div>
+        <div class="grid grid-cols-2 gap-3">
+          <div>
+            <label class="block text-xs text-slate-300 mb-1">关联仓库</label>
+            <n-select v-model:value="pipelineForm.repository_id" :options="repos.map((r) => ({ label: r.name, value: r.id }))" />
+          </div>
+          <div>
+            <label class="block text-xs text-slate-300 mb-1">目标节点（可多选）</label>
+            <n-select v-model:value="pipelineForm.target_node_ids" multiple :options="nodes.map((n) => ({ label: `${n.name} (${n.environment})`, value: n.id }))" />
+          </div>
+        </div>
+        <div class="grid grid-cols-2 gap-3">
+          <div>
+            <label class="block text-xs text-slate-300 mb-1">目标制品部署路径</label>
+            <n-input v-model:value="pipelineForm.deploy_path" placeholder="/opt/app/service.jar" />
+          </div>
+          <div>
+            <label class="block text-xs text-slate-300 mb-1">服务日志路径（失败自诊断自动抓取）</label>
+            <n-input v-model:value="pipelineForm.log_path" placeholder="/var/log/app/service.log" />
+          </div>
+        </div>
+        <div>
+          <label class="block text-xs text-slate-300 mb-1">部署 / 重启命令</label>
+          <n-input v-model:value="pipelineForm.deploy_command" placeholder="systemctl restart orders-service" />
+        </div>
+      </div>
+      <template #footer>
+        <div class="flex justify-end gap-2">
+          <n-button @click="showCreatePipeline = false">取消</n-button>
+          <n-button type="primary" :loading="submitting" @click="handleCreatePipeline">创建流水线</n-button>
+        </div>
+      </template>
+    </n-modal>
+
+    <!-- 制品与一键回滚 Modal -->
+    <n-modal v-model:show="showArtifacts" preset="card" :title="`制品版本归档与一键回滚 · ${activePipeline?.name || ''}`" style="width: 620px">
+      <div v-if="artifacts.length === 0" class="py-6 text-center text-sm text-slate-400">暂无归档制品，完成一次成功部署后将自动归档 SHA256 版本。</div>
+      <div v-else class="space-y-2">
+        <div v-for="a in artifacts" :key="a.id" class="p-3 rounded-lg bg-slate-950 border border-slate-800 flex items-center justify-between gap-3 text-xs">
+          <div>
+            <div class="font-mono text-slate-200">#{{ a.id }} · Commit {{ a.commit_sha || '-' }} · {{ a.size_bytes }} B</div>
+            <div class="font-mono text-[11px] text-slate-500 mt-0.5">SHA256: {{ a.sha256 }}</div>
+          </div>
+          <n-button size="tiny" type="warning" secondary @click="rollbackArtifact(a)">SHA256 校验回滚</n-button>
+        </div>
+      </div>
+    </n-modal>
+
+    <!-- 部署历史详情与自诊断抽屉 -->
+    <n-drawer v-model:show="showHistoryDetail" :width="560" placement="right" close-on-esc>
+      <n-drawer-content :title="`部署详情 · #${historyDetail?.history.id || ''}`" closable>
+        <div v-if="historyDetail" class="space-y-4 text-xs">
+          <div v-if="historyDetail.failure_logs" class="space-y-1">
+            <div class="font-medium text-rose-300">AI-Native 失败自诊断报错片段</div>
+            <pre class="p-3 rounded-lg bg-rose-950/30 border border-rose-500/30 font-mono text-[11px] text-rose-200 whitespace-pre-wrap break-all">{{ historyDetail.failure_logs }}</pre>
+          </div>
+          <div class="space-y-1">
+            <div class="font-medium text-slate-300">完整执行日志</div>
+            <pre class="p-3 rounded-lg bg-slate-950 border border-slate-800 font-mono text-[11px] text-slate-300 whitespace-pre-wrap break-all">{{ historyDetail.history.logs || '(empty)' }}</pre>
+          </div>
+        </div>
+      </n-drawer-content>
+    </n-drawer>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { onMounted, ref } from 'vue'
+import { useMessage } from 'naive-ui'
+import { apiFetch } from '../api/client'
+
+const message = useMessage()
+const activeTab = ref('nodes')
+const submitting = ref(false)
+
+// Nodes
+const nodes = ref<any[]>([])
+const loadingNodes = ref(false)
+const batchChecking = ref(false)
+const checkingNodeId = ref<number | null>(null)
+const showCreateNode = ref(false)
+const nodeForm = ref({ name: '', host: '127.0.0.1', port: 9100, environment: 'dev', group_name: 'default', token: '' })
+const activeNode = ref<any>(null)
+const showConfig = ref(false)
+const loadingConfig = ref(false)
+const savingConfig = ref(false)
+const configForm = ref({ allowedPathsText: '', allowedCommandsText: '', blockedCommandsText: '', maxSizeMB: 200, chunkMaxMB: 32 })
+const showCaps = ref(false)
+const capsData = ref<Record<string, any> | null>(null)
+
+// Repos
+const repos = ref<any[]>([])
+const showCreateRepo = ref(false)
+const repoForm = ref({ name: '', local_path: '', default_branch: 'main', build_type: 'shell', build_command: '', artifact_pattern: '' })
+
+// Pipelines & Artifacts
+const pipelines = ref<any[]>([])
+const showCreatePipeline = ref(false)
+const runningPipelineId = ref<number | null>(null)
+const pipelineForm = ref({
+  name: '',
+  environment: 'test',
+  repository_id: null as number | null,
+  target_node_ids: [] as number[],
+  deploy_path: '',
+  deploy_command: '',
+  log_path: '',
+})
+const showArtifacts = ref(false)
+const activePipeline = ref<any>(null)
+const artifacts = ref<any[]>([])
+
+// Histories
+const histories = ref<any[]>([])
+const showHistoryDetail = ref(false)
+const historyDetail = ref<any>(null)
+
+const envOptions = [
+  { label: 'dev', value: 'dev' },
+  { label: 'test', value: 'test' },
+  { label: 'staging', value: 'staging' },
+  { label: 'prod', value: 'prod' },
+]
+const buildTypeOptions = [
+  { label: 'shell', value: 'shell' },
+  { label: 'go', value: 'go' },
+  { label: 'maven', value: 'maven' },
+  { label: 'gradle', value: 'gradle' },
+  { label: 'node', value: 'node' },
+  { label: 'none', value: 'none' },
+]
+
+function envTagType(env: string) {
+  if (env === 'prod') return 'error'
+  if (env === 'staging') return 'warning'
+  return 'info'
+}
+function formatTime(iso?: string) {
+  if (!iso) return '-'
+  const d = new Date(iso)
+  return Number.isNaN(d.getTime()) ? iso : d.toLocaleString('zh-CN', { hour12: false })
+}
+
+async function fetchNodes() {
+  loadingNodes.value = true
+  try {
+    const resp = await apiFetch<{ items: any[] }>('/api/nodes')
+    nodes.value = resp.items || []
+  } finally {
+    loadingNodes.value = false
+  }
+}
+async function fetchRepos() {
+  const resp = await apiFetch<{ items: any[] }>('/api/repositories')
+  repos.value = resp.items || []
+}
+async function fetchPipelines() {
+  const resp = await apiFetch<{ items: any[] }>('/api/pipelines')
+  pipelines.value = resp.items || []
+}
+async function fetchHistories() {
+  const resp = await apiFetch<{ items: any[] }>('/api/deploy-histories')
+  histories.value = resp.items || []
+}
+
+function openCreateNode() {
+  nodeForm.value = { name: '', host: '127.0.0.1', port: 9100, environment: 'dev', group_name: 'default', token: '' }
+  showCreateNode.value = true
+}
+async function handleCreateNode() {
+  submitting.value = true
+  try {
+    await apiFetch('/api/nodes', { method: 'POST', body: JSON.stringify(nodeForm.value) })
+    message.success('节点已添加')
+    showCreateNode.value = false
+    await fetchNodes()
+  } catch (err: any) {
+    message.error(err?.message || '添加失败')
+  } finally {
+    submitting.value = false
+  }
+}
+async function handleCheckHealth(node: any) {
+  checkingNodeId.value = node.id
+  try {
+    await apiFetch(`/api/nodes/${node.id}/check`, { method: 'POST' })
+    message.success(`节点 ${node.name} 在线`)
+    await fetchNodes()
+  } catch (err: any) {
+    message.error(err?.message || '探活失败')
+    await fetchNodes()
+  } finally {
+    checkingNodeId.value = null
+  }
+}
+async function handleBatchCheck() {
+  batchChecking.value = true
+  try {
+    await apiFetch('/api/nodes/batch-check', { method: 'POST' })
+    message.success('批量探活完成')
+    await fetchNodes()
+  } finally {
+    batchChecking.value = false
+  }
+}
+async function handleProbeCaps(node: any) {
+  activeNode.value = node
+  try {
+    const resp = await apiFetch<{ data: Record<string, any> }>(`/api/nodes/${node.id}/capabilities`)
+    capsData.value = resp.data
+    showCaps.value = true
+  } catch (err: any) {
+    message.error(err?.message || '能力探测失败')
+  }
+}
+async function openConfigModal(node: any) {
+  activeNode.value = node
+  showConfig.value = true
+  loadingConfig.value = true
+  try {
+    const resp = await apiFetch<{ data: any }>(`/api/nodes/${node.id}/config`)
+    configForm.value = {
+      allowedPathsText: (resp.data.security.allowed_paths || []).join('\n'),
+      allowedCommandsText: (resp.data.security.allowed_commands || []).join('\n'),
+      blockedCommandsText: (resp.data.security.blocked_commands || []).join('\n'),
+      maxSizeMB: resp.data.upload?.max_size_mb || 200,
+      chunkMaxMB: resp.data.upload?.chunk_max_mb || 32,
+    }
+  } catch (err: any) {
+    message.error(err?.message || '获取节点策略失败')
+    showConfig.value = false
+  } finally {
+    loadingConfig.value = false
+  }
+}
+async function handleSaveConfig() {
+  if (!activeNode.value) return
+  savingConfig.value = true
+  const splitLines = (s: string) => s.split('\n').map((x) => x.trim()).filter(Boolean)
+  try {
+    await apiFetch(`/api/nodes/${activeNode.value.id}/config`, {
+      method: 'PUT',
+      body: JSON.stringify({
+        security: {
+          allowed_paths: splitLines(configForm.value.allowedPathsText),
+          allowed_commands: splitLines(configForm.value.allowedCommandsText),
+          blocked_commands: splitLines(configForm.value.blockedCommandsText),
+        },
+        upload: { max_size_mb: configForm.value.maxSizeMB, chunk_max_mb: configForm.value.chunkMaxMB },
+      }),
+    })
+    message.success('策略已热下发')
+    showConfig.value = false
+  } catch (err: any) {
+    message.error(err?.message || '下发失败')
+  } finally {
+    savingConfig.value = false
+  }
+}
+async function handleDeleteNode(node: any) {
+  await apiFetch(`/api/nodes/${node.id}`, { method: 'DELETE' })
+  message.success(`已删除节点 ${node.name}`)
+  await fetchNodes()
+}
+
+function openCreateRepo() {
+  repoForm.value = { name: '', local_path: '', default_branch: 'main', build_type: 'shell', build_command: '', artifact_pattern: '' }
+  showCreateRepo.value = true
+}
+async function handleCreateRepo() {
+  submitting.value = true
+  try {
+    await apiFetch('/api/repositories', { method: 'POST', body: JSON.stringify(repoForm.value) })
+    message.success('仓库已添加')
+    showCreateRepo.value = false
+    await fetchRepos()
+  } catch (err: any) {
+    message.error(err?.message || '添加仓库失败')
+  } finally {
+    submitting.value = false
+  }
+}
+async function pullRepo(r: any) {
+  try {
+    await apiFetch(`/api/repositories/${r.id}/pull`, { method: 'POST', body: JSON.stringify({}) })
+    message.success(`仓库 ${r.name} 拉取成功`)
+  } catch (err: any) {
+    message.error(err?.message || '拉取失败')
+  }
+}
+async function deleteRepo(r: any) {
+  await apiFetch(`/api/repositories/${r.id}`, { method: 'DELETE' })
+  message.success(`已删除仓库 ${r.name}`)
+  await fetchRepos()
+}
+
+function openCreatePipeline() {
+  pipelineForm.value = {
+    name: '',
+    environment: 'test',
+    repository_id: repos.value[0]?.id || null,
+    target_node_ids: [],
+    deploy_path: '',
+    deploy_command: '',
+    log_path: '',
+  }
+  showCreatePipeline.value = true
+}
+async function handleCreatePipeline() {
+  submitting.value = true
+  try {
+    await apiFetch('/api/pipelines', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: pipelineForm.value.name,
+        environment: pipelineForm.value.environment,
+        repository_id: pipelineForm.value.repository_id || 0,
+        target_node_ids_json: JSON.stringify(pipelineForm.value.target_node_ids),
+        deploy_path: pipelineForm.value.deploy_path,
+        deploy_command: pipelineForm.value.deploy_command,
+        log_path: pipelineForm.value.log_path,
+      }),
+    })
+    message.success('流水线已创建')
+    showCreatePipeline.value = false
+    await fetchPipelines()
+  } catch (err: any) {
+    message.error(err?.message || '创建失败')
+  } finally {
+    submitting.value = false
+  }
+}
+async function runPipeline(pl: any) {
+  runningPipelineId.value = pl.id
+  try {
+    const resp = await apiFetch<{ data: any }>(`/api/pipelines/${pl.id}/run`, { method: 'POST', body: JSON.stringify({}) })
+    message.info(`流水线执行结束：${resp.data?.history?.status || 'done'}`)
+    await fetchHistories()
+  } catch (err: any) {
+    message.error(err?.message || '执行失败')
+  } finally {
+    runningPipelineId.value = null
+  }
+}
+async function deletePipeline(pl: any) {
+  await apiFetch(`/api/pipelines/${pl.id}`, { method: 'DELETE' })
+  message.success(`已删除流水线 ${pl.name}`)
+  await fetchPipelines()
+}
+async function openArtifactsModal(pl: any) {
+  activePipeline.value = pl
+  const resp = await apiFetch<{ items: any[] }>(`/api/pipelines/${pl.id}/artifacts`)
+  artifacts.value = resp.items || []
+  showArtifacts.value = true
+}
+async function rollbackArtifact(a: any) {
+  if (!activePipeline.value) return
+  try {
+    await apiFetch(`/api/pipelines/${activePipeline.value.id}/rollback`, {
+      method: 'POST',
+      body: JSON.stringify({ artifact_id: a.id }),
+    })
+    message.success('回滚执行完成')
+    showArtifacts.value = false
+    await fetchHistories()
+  } catch (err: any) {
+    message.error(err?.message || '回滚失败')
+  }
+}
+async function openHistoryDetail(h: any) {
+  const resp = await apiFetch<{ data: any }>(`/api/deploy-histories/${h.id}`)
+  historyDetail.value = resp.data
+  showHistoryDetail.value = true
+}
+async function continueBatch(h: any) {
+  try {
+    await apiFetch(`/api/deploy-histories/${h.id}/continue`, { method: 'POST' })
+    message.success('已续跑下一批节点')
+    await fetchHistories()
+  } catch (err: any) {
+    message.error(err?.message || '续跑失败')
+  }
+}
+
+onMounted(() => {
+  fetchNodes()
+  fetchRepos()
+  fetchPipelines()
+  fetchHistories()
+})
+</script>

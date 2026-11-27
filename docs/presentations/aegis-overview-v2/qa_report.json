@@ -1,0 +1,57 @@
+{
+  "result": "passed",
+  "slides": 2,
+  "aspect_ratio": "16:9",
+  "backend": "built-in image tool / image_gen__imagegen",
+  "actual_model": "not exposed; not asserted",
+  "upstream_commit": "781c3cc1a29fe91bda3392b684d104a13342dace",
+  "visual_qa": "Parent visually inspected both freshly generated images; Chinese readable, no observed clipping or overlap, style coherent, safety governance/production approval/audit core; plugin footer only.",
+  "artifact_checks": [
+    {
+      "slide": 1,
+      "pixels": [
+        1672,
+        941
+      ],
+      "embedded_image_exact_match": true,
+      "regenerated_differs_from_v1": true,
+      "notes_characters": 306
+    },
+    {
+      "slide": 2,
+      "pixels": [
+        1672,
+        941
+      ],
+      "embedded_image_exact_match": true,
+      "regenerated_differs_from_v1": true,
+      "notes_characters": 312
+    }
+  ],
+  "zip_integrity": "passed",
+  "job_statuses": [
+    {
+      "slide": "slide_01",
+      "status": "accepted"
+    },
+    {
+      "slide": "slide_02",
+      "status": "recorded"
+    }
+  ],
+  "speaker_notes": "2/2 embedded",
+  "pptx": "/Users/renhaihua/03-IdeaProjects/aegis-mcp/docs/presentations/aegis-overview-v2/aegis-overview-v2.pptx",
+  "pptx_bytes": 2607471,
+  "skill_maintenance": {
+    "other_skill_types_removed": 6,
+    "paths_removed": 26,
+    "copies_updated": 4,
+    "files_match_upstream": true,
+    "presentations_plugin_removed": true,
+    "backup": "/Users/renhaihua/.codex/skill-backups/aegis-ppt-refresh-20261126/skills-before.tar.gz"
+  },
+  "limitations": [
+    "Image-based slides; text and diagrams are not separately editable.",
+    "Product positioning and planned capabilities, not a claim that all functionality is shipped."
+  ]
+}

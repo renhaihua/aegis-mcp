@@ -1,0 +1,304 @@
+package service
+
+import (
+	"encoding/json"
+	"fmt"
+	"strconv"
+	"strings"
+
+	"aegis-mcp/internal/model"
+
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+)
+
+// SanitizerRule defines a regex redaction rule applied to MCP tool outputs.
+type SanitizerRule struct {
+	Name        string `json:"name"`
+	Pattern     string `json:"pattern"`
+	Replacement string `json:"replacement"`
+	Enabled     bool   `json:"enabled"`
+}
+
+// IMChannelSettings holds IM approval card channel configuration.
+type IMChannelSettings struct {
+	Enabled    bool   `json:"enabled"`
+	WebhookURL string `json:"webhook_url"`
+	AppKey     string `json:"app_key,omitempty"`
+	AppSecret  string `json:"app_secret,omitempty"`
+}
+
+// IMSettings groups DingTalk, Feishu, and WeCom approval channels.
+type IMSettings struct {
+	DingTalk IMChannelSettings `json:"dingtalk"`
+	Feishu   IMChannelSettings `json:"feishu"`
+	WeCom    IMChannelSettings `json:"wecom"`
+}
+
+// AgentSecurityTemplate is the global default security policy pushed to nodes.
+type AgentSecurityTemplate struct {
+	AllowedPaths    []string `json:"allowed_paths"`
+	AllowedCommands []string `json:"allowed_commands"`
+	BlockedCommands []string `json:"blocked_commands"`
+}
+
+// AgentUploadTemplate is the global default upload limit template for nodes.
+type AgentUploadTemplate struct {
+	MaxSizeMB  int `json:"max_size_mb"`
+	ChunkMaxMB int `json:"chunk_max_mb"`
+}
+
+// SSOProviderSetting configures one SSO identity provider (OIDC / Feishu / DingTalk).
+type SSOProviderSetting struct {
+	Enabled          bool   `json:"enabled"`
+	ClientID         string `json:"client_id"`
+	ClientSecret     string `json:"client_secret"`
+	Endpoint         string `json:"endpoint"`
+	Scopes           string `json:"scopes"`
+	RedirectURI      string `json:"redirect_uri"`
+	BaseURL          string `json:"base_url"`
+	AuthorizeBaseURL string `json:"authorize_base_url"`
+	DefaultRole      string `json:"default_role"`
+	DisplayName      string `json:"display_name"`
+}
+
+// SSOSettings groups the three supported SSO providers.
+type SSOSettings struct {
+	OIDC     SSOProviderSetting `json:"oidc"`
+	Feishu   SSOProviderSetting `json:"feishu"`
+	DingTalk SSOProviderSetting `json:"dingtalk"`
+}
+
+// RuntimeSettings is the typed representation of system_configs.
+type RuntimeSettings struct {
+	ApprovalTTLHours  int                   `json:"approval_ttl_hours"`
+	ArtifactRetention int                   `json:"artifact_retention"`
+	AuditRetentionDay int                   `json:"audit_retention_days"`
+	SanitizerRules    []SanitizerRule       `json:"sanitizer_rules"`
+	IM                IMSettings            `json:"im"`
+	SSO               SSOSettings           `json:"sso"`
+	AgentSecurity     AgentSecurityTemplate `json:"agent_security"`
+	AgentUpload       AgentUploadTemplate   `json:"agent_upload"`
+}
+
+// DefaultRuntimeSettings returns the safe baseline settings for a new installation.
+func DefaultRuntimeSettings() RuntimeSettings {
+	return RuntimeSettings{
+		ApprovalTTLHours:  24,
+		ArtifactRetention: 5,
+		AuditRetentionDay: 90,
+		SanitizerRules: []SanitizerRule{
+			{Name: "bearer_token", Pattern: `(?i)bearer\s+[A-Za-z0-9\-._~+/]+=*`, Replacement: "Bearer <REDACTED>", Enabled: true},
+			{Name: "password_kv", Pattern: `(?i)(password|passwd|pwd)\s*[:=]\s*[^\s,"']+`, Replacement: "$1=<REDACTED>", Enabled: true},
+			{Name: "dsn_secret", Pattern: `(?i)(mysql|postgres|postgresql|redis|mongodb)://[^:\s]+:[^@\s]+@`, Replacement: "$1://<REDACTED>@", Enabled: true},
+		},
+		IM:  IMSettings{},
+		SSO: SSOSettings{},
+		AgentSecurity: AgentSecurityTemplate{
+			AllowedPaths: []string{"/opt/app", "/data/app", "/var/log"},
+			AllowedCommands: []string{
+				"systemctl", "journalctl", "docker", "java -jar",
+				"ls", "cat", "tail", "grep", "head", "wc", "find",
+				"mkdir", "cp", "mv", "chmod", "ps", "kill", "nohup", "unzip", "tar",
+			},
+			BlockedCommands: []string{"rm -rf /", "mkfs", "dd if=", "shutdown", "reboot"},
+		},
+		AgentUpload: AgentUploadTemplate{
+			MaxSizeMB:  200,
+			ChunkMaxMB: 32,
+		},
+	}
+}
+
+// SettingsService manages typed runtime settings persisted in system_configs.
+type SettingsService struct {
+	db *gorm.DB
+}
+
+// NewSettingsService creates a SettingsService.
+func NewSettingsService(db *gorm.DB) *SettingsService {
+	return &SettingsService{db: db}
+}
+
+// EnsureDefaults seeds default system_configs entries if missing without overwriting existing values.
+func (s *SettingsService) EnsureDefaults() error {
+	defaults := DefaultRuntimeSettings()
+	entries := []struct {
+		category string
+		key      string
+		value    string
+	}{
+		{"approval", "ttl_hours", strconv.Itoa(defaults.ApprovalTTLHours)},
+		{"artifacts", "retention", strconv.Itoa(defaults.ArtifactRetention)},
+		{"audit", "retention_days", strconv.Itoa(defaults.AuditRetentionDay)},
+		{"sanitizer", "rules_json", mustJSON(defaults.SanitizerRules)},
+		{"im", "channels_json", mustJSON(defaults.IM)},
+		{"sso", "providers_json", mustJSON(defaults.SSO)},
+		{"agent_template", "security_json", mustJSON(defaults.AgentSecurity)},
+		{"agent_template", "upload_json", mustJSON(defaults.AgentUpload)},
+	}
+	for _, e := range entries {
+		config := model.SystemConfig{
+			Category: e.category,
+			Key:      e.key,
+			Value:    e.value,
+		}
+		if err := s.db.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "category"}, {Name: "key"}},
+			DoNothing: true,
+		}).Create(&config).Error; err != nil {
+			return fmt.Errorf("seed config %s.%s: %w", e.category, e.key, err)
+		}
+	}
+	return nil
+}
+
+// Load returns the current typed runtime settings from system_configs.
+func (s *SettingsService) Load() (*RuntimeSettings, error) {
+	cfg := DefaultRuntimeSettings()
+	var rows []model.SystemConfig
+	if err := s.db.Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	for _, r := range rows {
+		switch r.Category + "." + r.Key {
+		case "approval.ttl_hours":
+			if v, err := strconv.Atoi(r.Value); err == nil && v >= 1 && v <= 720 {
+				cfg.ApprovalTTLHours = v
+			}
+		case "artifacts.retention":
+			if v, err := strconv.Atoi(r.Value); err == nil && v >= 1 && v <= 100 {
+				cfg.ArtifactRetention = v
+			}
+		case "audit.retention_days":
+			if v, err := strconv.Atoi(r.Value); err == nil && v >= 1 && v <= 3650 {
+				cfg.AuditRetentionDay = v
+			}
+		case "sanitizer.rules_json":
+			var rules []SanitizerRule
+			if err := json.Unmarshal([]byte(r.Value), &rules); err == nil {
+				cfg.SanitizerRules = rules
+			}
+		case "im.channels_json":
+			var imCfg IMSettings
+			if err := json.Unmarshal([]byte(r.Value), &imCfg); err == nil {
+				cfg.IM = imCfg
+			}
+		case "sso.providers_json":
+			var ssoCfg SSOSettings
+			if err := json.Unmarshal([]byte(r.Value), &ssoCfg); err == nil {
+				cfg.SSO = ssoCfg
+			}
+		case "agent_template.security_json":
+			var sec AgentSecurityTemplate
+			if err := json.Unmarshal([]byte(r.Value), &sec); err == nil {
+				cfg.AgentSecurity = sec
+			}
+		case "agent_template.upload_json":
+			var up AgentUploadTemplate
+			if err := json.Unmarshal([]byte(r.Value), &up); err == nil {
+				cfg.AgentUpload = up
+			}
+		}
+	}
+	return &cfg, nil
+}
+
+// Save validates and upserts all runtime settings.
+func (s *SettingsService) Save(in RuntimeSettings) (*RuntimeSettings, error) {
+	if in.ApprovalTTLHours < 1 || in.ApprovalTTLHours > 720 {
+		return nil, fmt.Errorf("approval_ttl_hours must be between 1 and 720")
+	}
+	if in.ArtifactRetention < 1 || in.ArtifactRetention > 100 {
+		return nil, fmt.Errorf("artifact_retention must be between 1 and 100")
+	}
+	if in.AuditRetentionDay < 1 || in.AuditRetentionDay > 3650 {
+		return nil, fmt.Errorf("audit_retention_days must be between 1 and 3650")
+	}
+	if in.AgentUpload.MaxSizeMB <= 0 {
+		in.AgentUpload.MaxSizeMB = 200
+	}
+	if in.AgentUpload.ChunkMaxMB <= 0 {
+		in.AgentUpload.ChunkMaxMB = 32
+	}
+	if err := validateSSODefaultRole(in.SSO.OIDC, in.SSO.Feishu, in.SSO.DingTalk); err != nil {
+		return nil, err
+	}
+
+	// Preserve existing IM and SSO secrets when incoming secret fields are empty.
+	if prev, err := s.Load(); err == nil {
+		if in.IM.DingTalk.AppSecret == "" {
+			in.IM.DingTalk.AppSecret = prev.IM.DingTalk.AppSecret
+		}
+		if in.IM.Feishu.AppSecret == "" {
+			in.IM.Feishu.AppSecret = prev.IM.Feishu.AppSecret
+		}
+		if in.IM.WeCom.AppSecret == "" {
+			in.IM.WeCom.AppSecret = prev.IM.WeCom.AppSecret
+		}
+		if in.SSO.OIDC.ClientSecret == "" {
+			in.SSO.OIDC.ClientSecret = prev.SSO.OIDC.ClientSecret
+		}
+		if in.SSO.Feishu.ClientSecret == "" {
+			in.SSO.Feishu.ClientSecret = prev.SSO.Feishu.ClientSecret
+		}
+		if in.SSO.DingTalk.ClientSecret == "" {
+			in.SSO.DingTalk.ClientSecret = prev.SSO.DingTalk.ClientSecret
+		}
+	}
+
+	pairs := []model.SystemConfig{
+		{Category: "approval", Key: "ttl_hours", Value: strconv.Itoa(in.ApprovalTTLHours)},
+		{Category: "artifacts", Key: "retention", Value: strconv.Itoa(in.ArtifactRetention)},
+		{Category: "audit", Key: "retention_days", Value: strconv.Itoa(in.AuditRetentionDay)},
+		{Category: "sanitizer", Key: "rules_json", Value: mustJSON(in.SanitizerRules)},
+		{Category: "im", Key: "channels_json", Value: mustJSON(in.IM)},
+		{Category: "sso", Key: "providers_json", Value: mustJSON(in.SSO)},
+		{Category: "agent_template", Key: "security_json", Value: mustJSON(in.AgentSecurity)},
+		{Category: "agent_template", Key: "upload_json", Value: mustJSON(in.AgentUpload)},
+	}
+	for _, p := range pairs {
+		if err := s.db.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "category"}, {Name: "key"}},
+			DoUpdates: clause.AssignmentColumns([]string{"value", "updated_at"}),
+		}).Create(&p).Error; err != nil {
+			return nil, fmt.Errorf("upsert config %s.%s: %w", p.Category, p.Key, err)
+		}
+	}
+	return s.Load()
+}
+
+// Redacted returns a copy of RuntimeSettings with secret fields cleared for API responses.
+func (r RuntimeSettings) Redacted() RuntimeSettings {
+	out := r
+	out.IM.DingTalk.AppSecret = ""
+	out.IM.Feishu.AppSecret = ""
+	out.IM.WeCom.AppSecret = ""
+	out.SSO.OIDC.ClientSecret = ""
+	out.SSO.Feishu.ClientSecret = ""
+	out.SSO.DingTalk.ClientSecret = ""
+	return out
+}
+
+func validateSSODefaultRole(providers ...SSOProviderSetting) error {
+	for _, p := range providers {
+		role := strings.TrimSpace(p.DefaultRole)
+		if role == "" {
+			continue
+		}
+		switch role {
+		case "admin", "operator", "developer", "auditor":
+		default:
+			return fmt.Errorf("sso default_role must be one of admin, operator, developer, auditor")
+		}
+	}
+	return nil
+}
+
+func mustJSON(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return "{}"
+	}
+	return string(b)
+}

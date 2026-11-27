@@ -1,0 +1,20 @@
+# AegisMCP Server 最小启动配置
+server:
+  web_port: 8080           # Web 控制台与 REST API 端口
+  mcp_port: 9090           # 统一 MCP 网关端口（Streamable HTTP + SSE）
+  admin_token: ""          # 留空首次启动自动生成并持久化到数据库
+
+database:
+  driver: sqlite           # sqlite（默认） | postgres
+  dsn: data/aegis.db       # sqlite 文件路径或 postgres DSN（如 host=127.0.0.1 user=aegis password=secret dbname=aegis port=5432 sslmode=disable TimeZone=UTC）
+
+limiter:
+  driver: memory           # memory（默认，单机进程内） | redis（多实例共享计数）
+  redis_addr: ""           # 例：127.0.0.1:6379
+  redis_username: ""       # Redis ACL 用户名（可选）
+  redis_password: ""       # Redis 密码（可选）
+  redis_db: 0              # Redis 逻辑库编号
+
+logging:
+  level: info
+  file: ""                 # 空则输出到 stderr

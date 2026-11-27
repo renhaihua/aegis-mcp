@@ -1,0 +1,146 @@
+package config
+
+import (
+	"fmt"
+	"os"
+
+	"gopkg.in/yaml.v3"
+)
+
+// ServerConfig holds the minimal startup configuration for aegis-server.
+// Runtime-tunable settings (policies, IM channels, sanitization rules) live in the database.
+type ServerConfig struct {
+	Server   ServerSection   `yaml:"server"`
+	Database DatabaseSection `yaml:"database"`
+	Limiter  LimiterSection  `yaml:"limiter"`
+	Logging  LoggingSection  `yaml:"logging"`
+}
+
+type ServerSection struct {
+	WebPort    int    `yaml:"web_port"`
+	MCPPort    int    `yaml:"mcp_port"`
+	AdminToken string `yaml:"admin_token"`
+}
+
+type DatabaseSection struct {
+	Driver string `yaml:"driver"` // sqlite (default) | postgres
+	DSN    string `yaml:"dsn"`
+}
+
+type LimiterSection struct {
+	Driver        string `yaml:"driver"` // memory (default) | redis
+	RedisAddr     string `yaml:"redis_addr"`
+	RedisUsername string `yaml:"redis_username"`
+	RedisPassword string `yaml:"redis_password"`
+	RedisDB       int    `yaml:"redis_db"`
+}
+
+type LoggingSection struct {
+	Level string `yaml:"level"`
+	File  string `yaml:"file"`
+}
+
+// AgentConfig holds the startup configuration for aegis-agent.
+type AgentConfig struct {
+	Agent    AgentSection    `yaml:"agent"`
+	Security SecuritySection `yaml:"security"`
+	Upload   UploadSection   `yaml:"upload"`
+}
+
+type AgentSection struct {
+	Port  int    `yaml:"port"`
+	Token string `yaml:"token"`
+}
+
+type SecuritySection struct {
+	AllowedPaths    []string `yaml:"allowed_paths"`
+	AllowedCommands []string `yaml:"allowed_commands"`
+	BlockedCommands []string `yaml:"blocked_commands"`
+}
+
+type UploadSection struct {
+	MaxSizeMB  int `yaml:"max_size_mb"`
+	ChunkMaxMB int `yaml:"chunk_max_mb"`
+}
+
+func DefaultServerConfig() *ServerConfig {
+	return &ServerConfig{
+		Server: ServerSection{
+			WebPort: 8080,
+			MCPPort: 9090,
+		},
+		Database: DatabaseSection{
+			Driver: "sqlite",
+			DSN:    "data/aegis.db",
+		},
+		Limiter: LimiterSection{
+			Driver: "memory",
+		},
+		Logging: LoggingSection{
+			Level: "info",
+		},
+	}
+}
+
+func LoadServerConfig(path string) (*ServerConfig, error) {
+	cfg := DefaultServerConfig()
+	if path == "" {
+		return cfg, nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return cfg, nil
+		}
+		return nil, fmt.Errorf("read server config %q: %w", path, err)
+	}
+	if err := yaml.Unmarshal(data, cfg); err != nil {
+		return nil, fmt.Errorf("parse server config %q: %w", path, err)
+	}
+	if cfg.Server.WebPort <= 0 {
+		cfg.Server.WebPort = 8080
+	}
+	if cfg.Server.MCPPort <= 0 {
+		cfg.Server.MCPPort = 9090
+	}
+	if cfg.Database.Driver == "" {
+		cfg.Database.Driver = "sqlite"
+	}
+	if cfg.Database.DSN == "" && cfg.Database.Driver == "sqlite" {
+		cfg.Database.DSN = "data/aegis.db"
+	}
+	if cfg.Limiter.Driver == "" {
+		cfg.Limiter.Driver = "memory"
+	}
+	return cfg, nil
+}
+
+func LoadAgentConfig(path string) (*AgentConfig, error) {
+	cfg := &AgentConfig{
+		Agent: AgentSection{Port: 9100},
+		Upload: UploadSection{
+			MaxSizeMB:  200,
+			ChunkMaxMB: 32,
+		},
+	}
+	if path == "" {
+		return cfg, nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read agent config %q: %w", path, err)
+	}
+	if err := yaml.Unmarshal(data, cfg); err != nil {
+		return nil, fmt.Errorf("parse agent config %q: %w", path, err)
+	}
+	if cfg.Agent.Port <= 0 {
+		cfg.Agent.Port = 9100
+	}
+	if cfg.Upload.MaxSizeMB <= 0 {
+		cfg.Upload.MaxSizeMB = 200
+	}
+	if cfg.Upload.ChunkMaxMB <= 0 {
+		cfg.Upload.ChunkMaxMB = 32
+	}
+	return cfg, nil
+}

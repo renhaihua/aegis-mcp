@@ -1,0 +1,80 @@
+{
+  "run_status": "slides_recorded",
+  "deck_name": "aegis-overview-v2",
+  "selected_backend": "built-in image tool",
+  "sample_generation_method": {
+    "backend_used": "built-in image tool",
+    "tool_name": "image_gen__imagegen",
+    "mode": "generate",
+    "prompt_source": "/Users/renhaihua/03-IdeaProjects/aegis-mcp/docs/presentations/aegis-overview-v2/sample_prompt.txt",
+    "size": "16:9 landscape requested; actual pixel dimensions recorded in QA",
+    "quality": "built-in default; no quality parameter exposed",
+    "model": "built-in default; no model parameter exposed",
+    "approved_sample_path": "/Users/renhaihua/03-IdeaProjects/aegis-mcp/docs/presentations/aegis-overview-v2/origin_image/slide_01.png",
+    "input_context_preparation": "Text-only for sample. Inspect local style reference with view_image and pass referenced_image_paths for subsequent generation.",
+    "handoff_rule": "Use this same built-in image_gen__imagegen backend in generate mode; return a blocker if unavailable.",
+    "approval_basis": "Previously confirmed outline, style A and built-in backend; user explicitly waived further confirmations and now requested full regeneration using updated upstream skill.",
+    "original_generated_source": "/Users/renhaihua/.codex/generated_images/01a215b3-6edc-77e0-b96b-520043110c60/exec-57ff2677-a114-4a57-91c7-f7116061182f.png",
+    "actual_model": "not exposed by built-in tool; not asserted"
+  },
+  "max_concurrent_slides": 1,
+  "slides": [
+    {
+      "slide_id": "slide_01",
+      "number": 1,
+      "title": "企业级 MCP 安全治理网关",
+      "job": "prompts/slide_01.json",
+      "out": "origin_image/slide_01.png",
+      "input_images": [],
+      "requires_context_images": false,
+      "status": "accepted",
+      "dispatch": null,
+      "result": {
+        "final_image": "origin_image/slide_01.png",
+        "accepted_sample": true
+      },
+      "blocker": null
+    },
+    {
+      "slide_id": "slide_02",
+      "number": 2,
+      "title": "面向企业生产操作的 MCP 治理层",
+      "job": "prompts/slide_02.json",
+      "out": "origin_image/slide_02.png",
+      "input_images": [
+        {
+          "path": "/Users/renhaihua/03-IdeaProjects/aegis-mcp/docs/presentations/aegis-overview-v2/origin_image/slide_01.png",
+          "role": "sample slide style reference; review confirmation waived by user",
+          "fidelity": "match palette, typography and fine-line language only; do not copy its architecture layout or content"
+        }
+      ],
+      "requires_context_images": true,
+      "status": "recorded",
+      "dispatch": {
+        "agent_id": "/root/slide_02_v2",
+        "agent_nickname": "slide_02_v2",
+        "prompt": "prompts/slide_02.json",
+        "prompt_sha256": "094315e4d9d972412b6239423d93a30ff5c073970a476ccb3be7465395966393",
+        "dispatched_at": "2026-11-26T03:11:01Z"
+      },
+      "result": {
+        "agent_id": "/root/slide_02_v2",
+        "backend_used": "built-in image tool",
+        "selected_source": "/Users/renhaihua/.codex/generated_images/01a215d5-99c1-7f42-8d39-4f0c7e3a3862/exec-515b77eb-06f1-48e6-ac29-9148e1968bc4.png",
+        "selected_source_sha256": "db66979861bae22b7f77cff84cb75ac4596702ad051b01372bf6835d2f798ff2",
+        "final_image": "origin_image/slide_02.png",
+        "final_image_sha256": "db66979861bae22b7f77cff84cb75ac4596702ad051b01372bf6835d2f798ff2",
+        "expected_backend": "built-in image tool",
+        "expected_backend_labels": [
+          "built-in image tool",
+          "image_gen__imagegen"
+        ],
+        "sample_generation_method_matched": true,
+        "qa_note": "Parent visually checked regenerated page: exact readable Chinese, governance/production approval/audit dominate; distinct composition and matching updated sample; no clipping or invented comparisons.",
+        "recorded_at": "2026-11-26T03:11:59Z"
+      },
+      "blocker": null
+    }
+  ],
+  "updated_at": "2026-11-26T03:11:59Z"
+}

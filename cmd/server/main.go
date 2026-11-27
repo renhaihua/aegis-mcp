@@ -1,0 +1,147 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"net/http"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"aegis-mcp/internal/audit"
+	"aegis-mcp/internal/auth"
+	"aegis-mcp/internal/config"
+	"aegis-mcp/internal/database"
+	"aegis-mcp/internal/gateway"
+	"aegis-mcp/internal/limiter"
+	"aegis-mcp/internal/model"
+	"aegis-mcp/internal/server"
+	"aegis-mcp/internal/server/agent_client"
+	"aegis-mcp/internal/server/api"
+	"aegis-mcp/internal/server/service"
+)
+
+func main() {
+	cfgPath := flag.String("config", "aegis.yaml", "path to server YAML config")
+	flag.Parse()
+
+	cfg, err := config.LoadServerConfig(*cfgPath)
+	if err != nil {
+		log.Fatalf("load config failed: %v", err)
+	}
+
+	db, err := database.Init(cfg.Database)
+	if err != nil {
+		log.Fatalf("init database failed: %v", err)
+	}
+
+	bootRes, err := service.Bootstrap(db, cfg)
+	if err != nil {
+		log.Fatalf("bootstrap database failed: %v", err)
+	}
+	if bootRes.AdminCreated {
+		log.Printf("[aegis-server] INITIAL ADMIN CREATED -> username: admin | password: %s (must change on first login)", bootRes.InitialAdminPassword)
+	}
+
+	settingsSvc := service.NewSettingsService(db)
+	if err := settingsSvc.EnsureDefaults(); err != nil {
+		log.Fatalf("init default settings failed: %v", err)
+	}
+
+	auditWriter := audit.NewAsyncWriter(2048, 50, 500*time.Millisecond, func(batch []model.AuditLog) error {
+		return db.Create(&batch).Error
+	})
+	defer auditWriter.Close()
+
+	agentClient := agent_client.NewClient()
+	agent_client.AttachAuditWriter(auditWriter)
+
+	userSvc := service.NewUserService(db, auth.DefaultJWTConfig(bootRes.JWTSecret))
+	ssoSvc := service.NewSSOService(db, settingsSvc, userSvc, auth.DefaultJWTConfig(bootRes.JWTSecret))
+	nodeSvc := service.NewNodeService(db, agentClient)
+	repoSvc := service.NewRepositoryService(db)
+	artifactSvc := service.NewArtifactService(db, "data/artifacts")
+	pipelineSvc := service.NewPipelineService(db, nodeSvc, repoSvc, artifactSvc, agentClient)
+
+	lim, err := limiter.New(cfg.Limiter)
+	if err != nil {
+		log.Fatalf("init limiter failed: %v", err)
+	}
+	if closer, ok := lim.(interface{ Close() error }); ok {
+		defer closer.Close()
+	}
+	tokenSvc := service.NewTokenService(db, lim)
+	policySvc := service.NewPolicyService(db)
+	gw := gateway.New(lim, auditWriter)
+	gw.SetPolicyEvaluator(policySvc)
+	approvalSvc := service.NewApprovalService(db, gw, settingsSvc)
+	auditSvc := service.NewAuditService(db, settingsSvc)
+	upstreamSvc := service.NewUpstreamService(db, gw, bootRes.JWTSecret)
+	metricsSvc := service.NewMetricsService(db)
+	gw.SetApprovalHook(approvalSvc)
+	gw.RegisterProvider(server.NewOpsProvider(nodeSvc, repoSvc, pipelineSvc, artifactSvc, agentClient))
+	upstreamSvc.RegisterAllEnabled()
+
+	// 1. Web Console & REST API (:8080)
+	router := api.NewRouter(api.RouterDeps{
+		DB:          db,
+		Gateway:     gw,
+		AuditWriter: auditWriter,
+		UserSvc:     userSvc,
+		SettingsSvc: settingsSvc,
+		NodeSvc:     nodeSvc,
+		TokenSvc:    tokenSvc,
+		PolicySvc:   policySvc,
+		ApprovalSvc: approvalSvc,
+		AuditSvc:    auditSvc,
+		RepoSvc:     repoSvc,
+		PipelineSvc: pipelineSvc,
+		ArtifactSvc: artifactSvc,
+		UpstreamSvc: upstreamSvc,
+		MetricsSvc:  metricsSvc,
+		SSOService:  ssoSvc,
+		AgentClient: agentClient,
+	})
+	webSrv := &http.Server{
+		Addr:    fmt.Sprintf(":%d", cfg.Server.WebPort),
+		Handler: router,
+	}
+
+	// 2. Unified MCP Gateway (:9090) supporting Streamable HTTP (/mcp) + SSE (/sse, /message)
+	// Protected by AgentToken SHA-256 Auth + IP brute-force lockout middleware.
+	mcpAuthMW := gateway.NewMCPAuthMiddleware(tokenSvc, auditWriter)
+	mcpHTTP := &http.Server{
+		Addr:    fmt.Sprintf(":%d", cfg.Server.MCPPort),
+		Handler: gateway.NewMCPHTTPHandler(gw, mcpAuthMW),
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	approvalSvc.StartExpiryWorker(ctx)
+	auditSvc.StartRetentionWorker(ctx)
+
+	go func() {
+		log.Printf("[aegis-server] Web & REST listening on http://0.0.0.0:%d", cfg.Server.WebPort)
+		if err := webSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("web server error: %v", err)
+		}
+	}()
+
+	go func() {
+		log.Printf("[aegis-server] MCP Gateway listening on http://0.0.0.0:%d (/mcp & /sse)", cfg.Server.MCPPort)
+		if err := mcpHTTP.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("mcp server error: %v", err)
+		}
+	}()
+
+	<-ctx.Done()
+	log.Println("[aegis-server] shutting down gracefully...")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = webSrv.Shutdown(shutdownCtx)
+	_ = mcpHTTP.Shutdown(shutdownCtx)
+}

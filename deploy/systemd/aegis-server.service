@@ -1,0 +1,49 @@
+[Unit]
+Description=AegisMCP Server (Web Console + Unified MCP Gateway)
+Documentation=https://github.com/aegis-mcp/aegis-mcp
+# 依赖网络就绪，保证监听 0.0.0.0 的端口可用
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+
+# 运行身份：由 deploy/install.sh 创建的专用系统用户/组
+# 如使用其他账户，请同步替换 User= / Group= / WorkingDirectory= 中的 aegis
+User=aegis
+Group=aegis
+
+# 工作目录用于解析相对路径（如 data/artifacts）；数据文件落在 /var/lib/aegis
+WorkingDirectory=/var/lib/aegis
+
+# GIN_MODE=release 关闭 Gin 调试输出，降低生产环境日志噪声
+# TZ 可按需替换（如 Asia/Shanghai / UTC）
+Environment=GIN_MODE=release
+Environment=TZ=Asia/Shanghai
+Environment=HOME=/var/lib/aegis
+
+# 监听端口由 /etc/aegis/aegis.yaml 的 server.web_port / server.mcp_port 控制
+ExecStart=/opt/aegis/aegis-server -config /etc/aegis/aegis.yaml
+
+# 进程异常退出后 5 秒自动拉起
+Restart=always
+RestartSec=5
+
+# 文件描述符上限（高并发 MCP / SSE 长连接场景）
+LimitNOFILE=65535
+
+# 日志统一交给 journald，使用 journalctl -u aegis-server -f 查看
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=aegis-server
+
+# ---- 基础安全加固（可按实际环境调整）----
+NoNewPrivileges=true
+PrivateTmp=true
+# /usr、/boot、/etc 只读；数据目录保持可写
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=/var/lib/aegis
+
+[Install]
+WantedBy=multi-user.target

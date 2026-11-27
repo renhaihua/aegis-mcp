@@ -1,0 +1,10 @@
+{
+  "repository": "https://github.com/ningzimu/codex-ppt-skill",
+  "ref": "main",
+  "commit": "781c3cc1a29fe91bda3392b684d104a13342dace",
+  "skill_path": "skills/codex-ppt",
+  "selected_backend": "built-in image tool",
+  "actual_model": "not exposed by built-in tool",
+  "regenerate_all_slides": true,
+  "prior_confirmations": "Two pages, safety governance as core, style A, no further confirmation"
+}

@@ -1,0 +1,279 @@
+# AegisMCP 现有建设进展盘点与完整项目建设规划
+
+- **文档分类**：计划类（`docs/plans/`）
+- **关联需求基线**：[PRODUCT_VISION_AND_PRD.md](../requirements/PRODUCT_VISION_AND_PRD.md)
+- **项目规范基线**：[AGENTS.md](../../AGENTS.md)
+- **文档版本**：v1.0
+- **制定日期**：2026-11-26
+
+---
+
+## 一、现有建设进展全景盘点
+
+截至 2026-11-26，`aegis-mcp` 整体处于 **Phase 0（工程脚手架与基础设施底座）完成约 65%–70%** 的状态：仓库目录规范、编译链路、安全守卫与底层基础件均已跑通（`go test ./...` 30 项单测 100% 通过，`bin/aegis-server` 与 `bin/aegis-agent` 可正常构建），但**业务执行层、统一治理核心逻辑、Agent 执行器、IM 审批与前端 6 个业务页面仍处于骨架占位阶段**。
+
+### 1.1 各模块成熟度矩阵
+
+| 模块 / 层级 | 代码位置 | 状态 | 完成度 | 已落地能力 | 当前核心缺口 |
+|---|---|---:|---:|---|---|
+| **工程规范与构建** | `AGENTS.md`、`Makefile`、`*.yaml.example` | ✅ 已完成 | 100% | 双端配置模板、交叉编译命令、产品红线约束 | 缺离线部署包打包脚本与快速上手指南 |
+| **安全守卫底座** | `internal/security/` | ✅ 已完成 | 100% | `PathGuard`、`CommandGuard`、`SQLGuard` 完整移植，23 个单测全绿 | 尚未在 `aegis-agent` 实际执行处理器与 `mysql_query` 中挂接调用 |
+| **数据层与核心模型** | `internal/database/`、`internal/model/` | ✅ 基础就绪 | 90% | 纯 Go SQLite（`WAL` + `busy_timeout=5000` + `foreign_keys=ON`）；14 张核心表 AutoMigrate 单测通过 | 缺 `DeployHistoryNode`（分批部署节点级状态明细）及启动种子初始化（默认 admin/roles/内置 prod 规则） |
+| **异步审计与限流** | `internal/audit/`、`internal/limiter/` | ✅ 底座就绪 | 85% | `TraceID`、基础 `Redact`、`TruncateUTF8`、非阻塞批写 `AsyncWriter[T]`、`MemoryLimiter`（分钟限流+日预算） | 缺 `AuditService` 查询/回放聚合/过期清理；缺动态脱敏引擎与 Redis Limiter |
+| **统一 MCP 网关** | `internal/gateway/`、`cmd/server/main.go` | 🟡 骨架占位 | 25% | Streamable HTTP `/mcp` + SSE `/sse` `/message` 挂载；`Invoke` 管道框架 + 限流 + `prod` 硬编码兜底；仅注册 `aegis_gateway_status` | 缺 HTTP/MCP Token 鉴权中间件、Scope 校验、Policy-as-Code 引擎、审批挂起与恢复执行、`UpstreamMCPProxy`、`OutputSanitizer`、`BuiltinOpsProvider` 真实工具 |
+| **节点执行器 Agent** | `internal/agent/`、`cmd/agent/main.go` | 🟡 骨架占位 | 15% | Bearer Token 常量时间鉴权、`/api/health`、`/api/capabilities` | 缺全部执行 handler（`exec`/`upload`/`chunk`/`assemble`/`file`/`dir`/`log/search`/`git`/`mvn`/`healthcheck`/`artifact`/`config` 热切换与 `agent.state.json`） |
+| **IM 交互审批** | `internal/im/adapter.go` | 🟡 仅接口 | 10% | `ApprovalCard` 数据结构与 `Adapter` 接口定义 | 缺钉钉/飞书/企微具体实现、卡片回调验签路由、审批人身份映射与超时扫描 |
+| **Server 业务与 API** | `internal/server/api/router.go` | 🟡 骨架占位 | 10% | `/api/health`、SPA 静态资源嵌入；7 模块路由均为 `emptyList` 占位 | 缺 `internal/auth/`（JWT+RBAC）、`internal/server/agent_client/`、全部 `internal/server/service/` |
+| **Web 控制台** | `web/src/` | 🟡 骨架占位 | 15% | Vue 3 + TS + Tailwind + Naive UI 暗色框架、7 菜单导航、`OverviewView` 骨架 | 其余 6 模块均指向 `ModuleView.vue` 占位页；缺登录/改密页、鉴权拦截与真实业务页面 |
+
+### 1.2 当前基线与关键技术债
+
+1. **已验证的工程基线**：
+   - `go test -v ./...` 全部通过（`internal/audit` 4、`internal/database` 1、`internal/gateway` 1、`internal/limiter` 1、`internal/security` 23）。
+   - 前端 `web/dist` 已通过 `//go:embed all:dist` 嵌入 `aegis-server` 单二进制。
+2. **需在早期消除的关键技术债**：
+   - **MCP 端点无鉴权**：当前 `/mcp`、`/sse`、`/message` 直接裸暴露在 `:9090`，未接入 `AgentToken` 校验与 IP 失败锁定。
+   - **模型粒度缺口**：`DeployHistory` 仅记录整次流水线状态，尚无 `DeployHistoryNode` 明细表，无法支撑多节点分批部署（首批验证 → 暂停 → 续跑）及单节点健康检查状态追踪。
+   - **Web/REST 无认证**：当前 `/api/*` 未接入 JWT 认证与 RBAC 权限中间件，需在 Phase 0 收尾阶段率先补齐。
+
+---
+
+## 二、目标架构与产品边界重申
+
+### 2.1 统一治理管道（100% 不可绕过）
+
+所有内置 `BuiltinOpsProvider` 与外部 `UpstreamMCPProxy` 的工具调用，必须 100% 穿过以下 8 步管道：
+
+```mermaid
+flowchart LR
+    A["1. Auth & Identity<br/>Bearer/Query Token"] --> B["2. Scope Check<br/>Provider/Tool/Env 白名单"]
+    B --> C["3. Runtime Circuit<br/>频率/日预算/有效期/节点数"]
+    C --> D["4. Policy Engine<br/>deny > approval > auto<br/>(prod 不可覆盖)"]
+    D -->|deny| X["结构化拒绝 JSON + 审计"]
+    D -->|require_approval| E["审批单落库 + IM 交互卡片<br/>返回 approval_id"]
+    E -->|批准后恢复| F["5. Provider Dispatch<br/>BuiltinOps / UpstreamProxy"]
+    D -->|auto_approve| F
+    F --> G["6. Output Sanitizer<br/>敏感信息脱敏 + 智能截断"]
+    G --> H["7. Audit & Replay<br/>AsyncWriter 全链路落盘"]
+```
+
+### 2.2 不可逾越的产品红线
+
+- **坚决聚焦两件事**：① MCP 安全治理网关（Core Gateway）；② 内置轻量运维排障闭环（Built-in Ops Runtime）。
+- **坚决不做**：产品/需求/故事/任务管理、测试用例/压测平台、知识库/资料中心、通用监控告警平台。
+- **信息架构上限**：Web 控制台严格保持 **7 个一级菜单**（`Overview`、`Approvals`、`MCP Gateway`、`Ops & Deploy`、`Policies`、`Tokens`、`Audit & Settings`）；DORA/自治效能简报内嵌于 `Overview` 与 `Audit & Settings`，不新增一级菜单。
+
+---
+
+## 三、从 `devOpsHermes` 到 `aegis-mcp` 的资产移植与重构矩阵
+
+最大化复用前身项目已验证的工程代码，同时彻底剥离与项目/需求/发布单的耦合：
+
+| 策略 | `devOpsHermes` 源模块 | `aegis-mcp` 目标位置 | 改造要点 |
+|---|---|---|---|
+| **直接整包搬运** | `internal/security/*` | `internal/security/` | **已完成**（23 项单测通过） |
+| **直接整包搬运** | `internal/agent/handler/*`<br>`internal/agent/config.go` | `internal/agent/handler/`<br>`internal/agent/` | 保留 `exec`/`upload`/`file`/`dir`/`log_search`/`git`/`mvn`/`health`/`healthcheck`/`artifact` 及 `agent.state.json` 热更新，按 `aegis-mcp` 包名调整导入 |
+| **直接整包搬运** | `internal/server/agent_client/` | `internal/server/agent_client/` | 保留全部 Agent HTTP 调用与分片上传逻辑，接入 `audit.AsyncWriter` 回调记录 `agent_call` |
+| **直接整包搬运** | `internal/auth/jwt.go`、`password.go` | `internal/auth/` | 保留 bcrypt 与 JWT 签发/校验逻辑 |
+| **去耦移植** | `policy_svc`、`approval_svc`、`token_limit_svc`、`audit_svc` | `internal/server/service/` | 去除 `project_id` 外键，改为 `Provider` + `Environment` + `GroupName` 维度；支持内置与上游工具统一治理 |
+| **去耦移植** | `node_svc`、`repository_svc`、`pipeline_svc`、`artifact_svc`、`settings_svc`、`user_svc` | `internal/server/service/` | 去除对 `Product`/`ReleaseOrder` 的依赖；在 `pipeline_svc` 中强化**失败自动抓日志回传 AI**能力 |
+| **全新研发** | — | `internal/gateway/`（完整管道 + `UpstreamMCPProxy` + `OutputSanitizer`） | 全新解耦设计，杜绝旧 `server.go` 巨石文件 |
+| **全新研发** | — | `internal/im/`（钉钉/飞书/企微交互卡片与回调） | 原生支持手机端一键批准/驳回与状态回写 |
+| **全新研发** | — | `web/src/`（7 菜单极简控制台） | Vue 3 + TS + Tailwind + Naive UI，暗色/浅色极简安全网关体验 |
+| **彻底舍弃** | `product`/`requirement`/`story`/`task`/`test_*`/`kb`/`incident`/`release`/`loadtest`/`ci` | 不迁移 | 永久排除在 `aegis-mcp` 之外 |
+
+---
+
+## 四、分阶段完整建设规划与可执行 Checklist
+
+```mermaid
+flowchart LR
+    P0["Phase 0 收尾<br/>底座补齐与 Agent 移植<br/>(第 1 周)"] --> P1["Phase 1<br/>AI 排障黄金闭环 + 基础治理<br/>(第 2–3 周)"]
+    P1 --> P2["Phase 2<br/>Upstream MCP Proxy + IM 审批<br/>(第 4–5 周)"]
+    P2 --> P3["Phase 3<br/>脱敏 / 效能 / 企业化发布<br/>(第 6 周+)"]
+```
+
+---
+
+### Phase 0 收尾：底座补齐与 Agent 执行器移植（第 1 周，约 3–4 天）
+
+> **阶段目标**：消除骨架阶段的底层缺口，让 `aegis-server` 具备完整认证与基础数据种子，`aegis-agent` 具备完整本地执行能力，Server ↔ Agent 通信与单测 100% 跑通。
+
+#### 后端与数据层 Checklist
+- [x] **补齐数据模型**：在 `internal/model/models.go` 新增 `DeployHistoryNode`（字段：`HistoryID`、`NodeID`、`NodeName`、`BatchIndex`、`Status`、`HealthStatus`、`FailureLogs`、`Logs`、`StartedAt`、`FinishedAt`），加入 `AllCoreModels()`。
+- [x] **启动种子初始化**：在 `internal/database/` 或 `internal/server/service/bootstrap.go` 实现幂等初始化：
+  - 默认 4 个角色（`admin` / `operator` / `developer` / `auditor`）及路由级权限表；
+  - 默认管理员账号（`admin`，`must_change_pwd=true`，首次启动打印随机初始密码或读配置）；
+  - 内置不可删除/不可覆盖规则：`prod` 环境写操作强制人工审批（`Builtin: true, Priority: 1000000`）。
+- [x] **移植认证与 RBAC**：搬运 `internal/auth/`（JWT + bcrypt），在 `internal/server/api/middleware/` 实现 `AuthMiddleware`、`MustChangePwdGuard`、`RequirePermission` 及 `AuditMiddleware`。
+- [x] **系统设置服务**：实现 `SettingsService`（读写 `system_configs`：审批 TTL、制品保留数、脱敏规则、IM 通道配置、全局 Agent 安全策略模板）。
+
+#### Agent 执行器与通信客户端 Checklist
+- [x] **移植 `aegis-agent` 执行处理器**：从 `devOpsHermes/internal/agent/handler/` 搬运并适配全部 handler 至 `internal/agent/handler/`：
+  - `POST /api/exec`（挂载 `CommandGuard`）
+  - `POST /api/upload`、`POST /api/upload/chunk`、`POST /api/upload/assemble`（挂载 `PathGuard` + MD5 终验）
+  - `GET /api/file`、`GET /api/dir`、`GET /api/log/search`（挂载 `PathGuard`）
+  - `POST /api/git/pull`、`GET /api/git/branches`、`GET /api/git/status`、`POST /api/mvn/build`
+  - `POST /api/healthcheck`（HTTP / TCP / Log 关键字探活）
+  - `POST /api/artifact/archive`、`GET /api/artifact/versions`、`GET /api/artifact/file`
+  - `GET/PUT /api/config`（原子写 `agent.state.json` 0600 权限并热切换 `PathGuard`/`CommandGuard`）
+- [x] **新增日志尾行错误提取接口（服务于 Phase 1 爽点）**：在 Agent 增加 `POST /api/log/tail-errors`（或在 `log_search` 扩展），支持按文件路径 + 时间窗/末尾 N 行提取 `ERROR`/`Exception`/`panic` 上下文。
+- [x] **移植 `agent_client`**：搬运 `internal/server/agent_client/`，接入 `TraceID` 透传与 `audit.AsyncWriter` 记录 `agent_call`。
+
+#### Phase 0 收尾验收标准
+- [x] `go test -v ./...` 覆盖安全守卫、Agent 执行 handler、Agent Client 与数据库迁移，全部通过。
+- [x] 启动 `aegis-server` 与 `aegis-agent`，通过 REST API 登录后可成功添加节点、探测 `/api/health` 与 `/api/capabilities`、下发安全策略热生效。
+
+---
+
+### Phase 1：路径 B — AI 排障黄金闭环与基础治理（第 2–3 周）
+
+> **阶段目标**：跑通开发者日常最高频的“改代码 → AI 触发构建/上传/重启/探活 → 失败自动回传关键报错日志 → AI 自修重发 → 一键回滚”全流程，同时补齐 Token Scope、Policy-as-Code、Web 审批与 7 菜单核心前端页面。
+
+#### 1. 统一治理管道核心（`internal/gateway/` & `internal/server/service/`）
+- [x] **MCP 端点认证中间件**：为 `:9090` 的 `/mcp`、`/sse`、`/message` 增加 Token 认证（支持 `Authorization: Bearer` 与 `?token=`），按 `TokenHash`（SHA-256）查库校验 `Enabled` 与 `ExpiresAt`；同 IP 连续失败 5 次锁定 15 分钟。
+- [x] **Scope 校验**：校验 `AgentToken.ScopesJSON`（支持通配符如 `builtin_ops:*`、`search_logs`）及 `AllowedEnvsJSON`，空权限默认全部拒绝。
+- [x] **运行时熔断集成**：接入 `MemoryLimiter`（`rate_limit_per_min`、`daily_budget`）及 `max_nodes` 检查（超节点上限自动降级为 `require_approval`）。
+- [x] **Policy-as-Code 策略引擎（`policy_svc.go`）**：
+  - 内存缓存 + 热更新（评估延迟 < 10ms）；
+  - 维度匹配：`ProviderPattern` × `EnvPattern` × `ToolPattern`（glob）× `CommandPrefixes` × `TimeWindow`；
+  - 优先级：`deny` > `require_approval` > `auto_approve`；内置 `prod` 规则不可覆盖；异常时 **fail-safe** 回退至人工审批；
+  - 支持 `DryRun` 模式（记录“本可放行”但实际仍走人工审批）与策略模拟测试（Dry-Run Test API）。
+- [x] **审批生命周期与执行恢复（`approval_svc.go`）**：
+  - 拦截时创建 `ApprovalRequest`（含 `TraceID`、策略快照 `PolicySnapshot`、`ExpiresAt`），返回 AI-Native 结构化 JSON（`code: "approval_required"`, `approval_id`, 提示调用 `approval_status`）；
+  - 管理员批准后，通过 `Gateway.ExecuteApproved(ctx, approvalID)` 恢复执行原工具，并将执行结果/错误写回 `ResultNote`；
+  - 后台每分钟扫描过期审批单并置为 `expired`；
+  - 自动放行的调用同步写入 `status=auto_approved` 记录以支持全量一屏回放。
+- [x] **审计与一屏回放（`audit_svc.go`）**：支持按 `trace_id`/`actor`/`provider`/`decision`/`status`/时间范围分页检索；`GET /api/approvals/:id/replay` 聚合请求参数、策略快照、审批记录与同 `trace_id` 下的全链路耗时；定时按保留天数清理历史审计。
+
+#### 2. Built-in Ops Runtime 与 AI 失败自诊断闭环
+- [x] **基础运维服务**：完成 `NodeService`（CRUD + 单/批量健康检查 + 节点配置代理 + 批量策略下发）、`RepositoryService`（CRUD + Git 拉取/分支查询）。
+- [x] **流水线引擎（`pipeline_svc.go`）**：
+  - 支持双模式构建（`BuildNodeID=0` Server 本机 / `>0` 远程 Agent 节点），支持 Maven/Gradle/Go/Node/自定义 Shell；
+  - 分片上传 + MD5 校验 + 执行部署命令；
+  - **健康门禁**：部署后调用 Agent `POST /api/healthcheck`（HTTP / TCP / Log 关键字 + 重试）；
+  - **分批部署**：支持 `BatchConfigJSON`（首批大小、批大小、`auto_continue`），失败自动暂停，支持 `POST /api/deploy-histories/:id/continue` 续跑；
+  - **AI-Native 失败自诊断反馈（核心爽点）**：
+    - 构建阶段失败：自动提取构建输出末尾关键错误上下文（Maven `[ERROR]` / Go 编译错误 / 通用尾 80 行），写入 `DeployHistory.FailureLogs` 并随 MCP 工具结果返回；
+    - 启动或健康检查失败：自动调用目标节点 Agent 拉取 `DeployPipeline.LogPath` 最新错误堆栈片段，结构化随结果直接返回给 AI Agent。
+- [x] **制品归档与一键回滚（`artifact_svc.go`）**：
+  - 部署成功后归档制品（记录 `CommitSHA`、`SHA256`、`SizeBytes`），按 `ArtifactRetention`（默认 5 版）自动淘汰旧版；
+  - 回滚前强制校验 `SHA256`，复用上传 + 部署 + 健康门禁通道，生成 `trigger_type=rollback` 记录；支持健康检查失败 `auto_rollback`。
+- [x] **BuiltinOpsProvider 全量工具注册**：将以下工具注册到 `Gateway` 并全部经过 `Invoke` 管道：
+  - `pipeline_list`、`pipeline_run`、`pipeline_status`、`deploy_history`、`pipeline_rollback`
+  - `node_list`、`node_status`、`repo_list`
+  - `execute_command`、`upload_file`、`upload_file_chunk`、`search_logs`、`read_file`、`list_directory`、`mysql_query`（带 `SQLGuard`）
+  - `approval_status`（供被拦截的 AI 查询审批状态与结果）
+
+#### 3. Web 控制台前端（严格 7 菜单落地）
+- [x] **认证与基础层**：登录页、首次强制改密页、Axios JWT 拦截器与 401/403 跳转、暗色/浅色主题切换。
+- [x] **1. Overview（总览看板）**：接入真实 `/api/overview` 数据（待审批角标、今日调用/自治率、在线节点数、已纳管上游数、最近部署与快速回滚入口）。
+- [x] **2. Approvals（审批中心）**：待办队列、一键批准/驳回、审批历史、**一屏 Trace 回放抽屉**（参数 + 策略快照 + 阶段耗时 + 下游输出）。
+- [x] **4. Ops & Deploy（交付与节点）**：Tab 分组管理（节点列表与安全策略下发 / 仓库管理 / 流水线配置含健康门禁与日志路径 / 部署历史实时日志、分批续跑与制品一键回滚）。
+- [x] **5. Policies（安全策略）**：Policy-as-Code CRUD、优先级排序、内置 `prod` 兜底规则锁定展示、Dry-Run 开关与策略模拟测算面板。
+- [x] **6. Tokens（Agent Token）**：创建 Token（一次性明文弹窗复制）、工具 Scope 勾选、环境白名单、限流/日预算/最大节点数/有效期配置、实时用量查看与一键吊销。
+- [x] **7. Audit & Settings（审计与设置）**：审计日志多维筛选与详情抽屉、系统设置（审批 TTL、制品保留数、全局安全策略模板）、用户与角色（RBAC）管理。
+
+#### Phase 1 验收标准（E2E Demo 级）
+- [x] **黄金排障闭环验收**：在测试服务故意注入启动异常，Cursor / Claude Code 调用一次 `pipeline_run`，无需人工登录服务器即可直接收到带 `failure_logs` 报错堆栈的 JSON，AI 自动定位代码行修复并二次触发 `pipeline_run` 健康探活通过。
+- [x] **安全与治理验收**：使用受限 Agent Token 触发 `prod` 环境部署必定返回 `approval_required` + `approval_id`；Web 审批批准后自动执行并归档制品；一屏回放可完整还原策略快照与 Trace；一键回滚验证 SHA256 通过。
+
+---
+
+### Phase 2：路径 A 跃迁 — Upstream MCP Proxy 与 IM 交互审批（第 4–5 周）
+
+> **阶段目标**：完成从“运维工具”向“AI 时代统一 MCP 安全治理网关”的跃迁，支持零侵入纳管外部第三方 MCP Server，并打通钉钉/飞书/企微手机端交互式审批闭环。
+
+#### 1. Upstream MCP Proxy（`internal/gateway/upstream_proxy.go` & `upstream_svc.go`）
+- [x] **凭据加密存储**：实现 AES-256-GCM 凭据加密工具，将 `UpstreamMCPServer.HeadersJSON` 加密落库，上游真实 Token/Headers **永不暴露给 AI Agent 或前端明文接口**。
+- [x] **多协议上游客户端**：基于 `mcp-go` client 封装 `UpstreamClient`，支持对接外部 `Streamable HTTP` 与 `SSE` MCP Server（含连接超时、重试与健康探测）。
+- [x] **工具发现与命名空间隔离**：
+  - 注册或同步上游 Server 时自动拉取 `tools/list`，缓存至 `upstream_mcp_tools`；
+  - 统一命名为 `<server_name>__<tool_name>`（如 `k8s__get_pods`、`gitlab__create_mr`），动态热注册/注销到网关 `MCPServer`；
+  - 支持单工具维度的 `Enabled` 开关与 `HighRisk` 标记配置。
+- [x] **统一治理穿透**：所有上游工具调用 100% 复用 `Gateway.Invoke()` 管道（Auth → Scope → Limiter → Policy → Approval/IM → Upstream Dispatch → Sanitizer → Audit），审计日志记录 `kind=upstream_mcp`。
+
+#### 2. IM 交互式审批闭环（`internal/im/`）
+- [x] **钉钉适配器（`dingtalk.go`）**：接入钉钉互动卡片（或机器人 ActionCard）推送审批单（含发起 Agent、环境、工具名、参数摘要、风险提示与【批准执行】/【驳回】按钮），支持回调签名校验与卡片状态更新。
+- [x] **飞书适配器（`feishu.go`）**：接入飞书开放平台交互式消息卡片，支持事件回调验签、批准/驳回动作处理与卡片回写。
+- [x] **企业微信适配器（`wecom.go`）**：接入企微应用模板卡片消息与回调验签。
+- [x] **统一回调网关与安全校验**：新增 `/api/im/callback/:channel`，校验签名 + 映射点击者到平台 `User` 并校验审批权限；通知发送失败自动重试 3 次，不阻断审批单创建主流程。
+
+#### 3. 前端页面补齐
+- [x] **3. MCP Gateway（MCP 网关）**：上游 MCP Server 注册/编辑/连通性探测/工具同步、工具列表命名空间与高危标记管理、内置 Ops 工具总开关。
+- [x] **7. Audit & Settings 扩展**：增加 IM 审批通道配置 Tab（钉钉/飞书/企微 AppKey/Secret/Webhook 配置与测试推送按钮）。
+
+#### Phase 2 验收标准（E2E Demo 级）
+- [x] 挂接至少 1 个真实外部 MCP Server（如 K8s MCP / GitHub MCP / DB MCP），AI 仅连接 AegisMCP 单一端点即可调用 `<server>__<tool>`；读操作命中策略自动放行，写操作触发飞书/钉钉交互卡片。
+- [x] 管理员在手机端点击【批准执行】后，网关自动校验审批人身份、执行上游工具、回写 IM 卡片状态为“已通过”，并在 Web 审批中心可一屏回放完整 Trace。
+
+---
+
+### Phase 3：输出脱敏、效能简报与企业化演进（第 6 周+）
+
+> **阶段目标**：补齐企业级数据防泄漏与高可用能力，完成开源发布准备与首批 3–5 家种子团队试用验证。
+
+#### 功能与企业化 Checklist
+- [x] **Output Sanitizer 引擎（`internal/gateway/sanitizer.go`）**：
+  - 在 `Gateway.Invoke` 返回结果前统一执行脱敏与长度智能截断；
+  - 内置常见敏感正则规则（Password、AK/SK、Bearer/JWT、数据库连接串、手机号、身份证号），支持在 `Audit & Settings` 动态启停与自定义正则。
+- [x] **轻量化效能与治理简报（`metrics_svc.go`）**：
+  - AI 自治看板（总调用量、自治放行率、审批通过率、平均审批耗时、高危拦截 TopN）内嵌于 `Overview`；
+  - 交付 DORA 简报（部署频率、变更失败率、平均恢复/回滚耗时，按人 vs AI 拆分，支持 CSV 导出）内嵌于 `Audit & Settings`。
+- [x] **高可用与多实例支持**：
+  - 在 `internal/database/` 启用 `gorm.io/driver/postgres` 支持外置 PostgreSQL；
+  - 在 `internal/limiter/` 实现 `RedisLimiter`（滑动窗口 + 日预算原子计数）。
+- [x] **企业身份与交付体验**：
+  - [x] SSO 登录集成（OIDC / 飞书 / 钉钉扫码登录）：新增 `internal/sso` 协议包（OIDC 发现 + RS256 ID Token / JWKS 校验、飞书、钉钉）、`SSOService`（签名 state、身份换取、自动建档/绑定、令牌签发）、`/api/auth/sso/*` 公共端点、登录页企业登录入口、`审计与设置 > SSO 单点登录` 配置页签；配套协议单测、服务单测与端到端集成测试。
+  - [x] 离线一键部署打包脚本：新增 `deploy/`（`package.sh`、`install.sh`、`aegis.yaml`/`aegis-agent.yaml` 模板、`systemd/` 单元），`make package` / `make dist` 交叉编译 Linux amd64 + arm64 并产出带校验和的 tarball。
+  - [x] 开源发布材料：`Dockerfile`、`docker-compose.yml`、[docs/deployment/QUICKSTART.md]、[docs/deployment/AI_AGENT_INTEGRATION.md]（Cursor & Claude Code 接入）。
+  - [ ] 演示视频（媒体交付物，需人工录制，不属代码范畴）。
+
+#### Phase 3 验收标准
+- [x] 包含密码、JWT、连接串的命令/日志输出在返回给 AI 前被 100% 自动打码。
+- [x] 在 PostgreSQL + Redis 环境下双实例 `aegis-server` 稳定运行；
+- [ ] 至少 3 个外部团队在测试/预发环境跑通试用。
+
+---
+
+## 五、核心接口契约与规范要点
+
+### 5.1 AI-Native 结构化返回契约
+
+所有经由 MCP 返回给 AI Agent 的业务拒绝、限流、审批挂起、执行失败，均以工具结果（`CallToolResult`）返回如下结构化 JSON，禁止返回裸 HTTP 500：
+
+```json
+{
+  "code": "approval_required | rate_limit_exceeded | daily_budget_exceeded | denied | deploy_failed | ok",
+  "message": "人类与 AI 均可直接理解的原因及下一步建议",
+  "trace_id": "tr_20261126_xxxxxx",
+  "approval_id": 42,
+  "retry_after": "2026-11-26T11:00:00Z",
+  "failure_logs": "...构建或启动失败时自动抓取的关键报错片段...",
+  "data": {}
+}
+```
+
+### 5.2 REST API 7 模块路由总览（统一在 `internal/server/api/router.go` 注册）
+
+| 模块 | 路由前缀 | 核心端点 |
+|---|---|---|
+| **认证与总览** | `/api/auth/*`、`/api/overview` | `login`、`refresh`、`me`、`change-password`、`overview`、`metrics/summary` |
+| **审批中心** | `/api/approvals/*` | `GET /`、`GET /:id`、`POST /:id/review`、`GET /:id/replay` |
+| **MCP 网关** | `/api/upstream-servers/*` | CRUD、`POST /:id/test`、`POST /:id/sync`、`PATCH /tools/:id` |
+| **交付与节点** | `/api/nodes/*`、`/api/repositories/*`、`/api/pipelines/*`、`/api/deploy-histories/*` | 节点 CRUD/探活/配置下发；仓库 CRUD；流水线 CRUD/触发；部署历史/制品/回滚/分批续跑 |
+| **安全策略** | `/api/policies/*` | CRUD、`POST /dry-run`（策略模拟测算） |
+| **Agent Token** | `/api/tokens/*` | `GET/POST/PUT/DELETE`、`PATCH /:id/status`、`GET /:id/usage` |
+| **审计与设置** | `/api/audit/*`、`/api/settings/*`、`/api/users/*`、`/api/roles`、`/api/im/callback/:channel` | 审计检索/统计、系统设置/脱敏规则/IM 通道、RBAC 用户角色、IM 回调 |
+
+---
+
+## 六、关键风险与质量保障策略
+
+| 风险项 | 影响 | 缓解措施 |
+|---|---|---|
+| **SQLite 并发写冲突** | 高频 MCP 调用与流水线日志更新引发 `SQLITE_BUSY` | 保持 `WAL` + `busy_timeout=5000` + `SetMaxOpenConns(1)`；审计 100% 走 `AsyncWriter` 批写；流水线日志按节流间隔刷盘 |
+| **上游 MCP 动态工具热同步** | 上游新增/删除工具时导致 MCP Client 工具列表不一致 | 注册/同步后调用 `mcp-go` 动态增删工具并通知客户端刷新；上游断连时仅降级该上游，不影响其他 Provider |
+| **IM 审批回调安全** | 伪造回调绕过人工审批 | 强制校验各平台请求签名 + 防重放时间戳 + 将 IM 用户映射到平台 `User` 并验证审批权限 |
+| **需求蔓延突破产品边界** | 重蹈旧项目 33 页面全家桶覆辙 | 严格执行 `AGENTS.md` 红线：任何 PR 不得新增 7 菜单外的一级导航或非核心业务表 |
+| **安全守卫回归** | 路径穿越/命令注入/无 WHERE 删库风险 | `internal/security` 与 `internal/gateway` 核心拦截路径保持 100% 单测覆盖，CI 强制运行 `go vet ./... && go test ./...` |

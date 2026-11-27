@@ -1,0 +1,23 @@
+# 构建镜像时排除与镜像无关的本地文件，缩小构建上下文
+.git
+.gitignore
+.idea
+.vscode
+**/.DS_Store
+
+# 本地构建产物与数据（不应进入镜像）
+bin/
+dist/
+data/
+*.db
+*.db-shm
+*.db-wal
+*.log
+
+# 前端依赖与本地构建产物：镜像内由 node 阶段重新构建
+web/node_modules/
+web/dist/
+
+# 演示/文档等非运行时必需内容
+docs/
+*.yaml.example

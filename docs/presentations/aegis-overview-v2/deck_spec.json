@@ -1,0 +1,145 @@
+{
+  "deck_name": "aegis-overview-v2",
+  "language": "Chinese",
+  "goal": "两页项目总体介绍，突出企业 MCP 安全治理、生产审批与审计，以及市场差异化定位。",
+  "selected_image_backend": "built-in image tool",
+  "max_concurrent_slides": 1,
+  "approval_override": "用户：继续，直接完成生成，不用再确认了。",
+  "sample_generation_method": {
+    "backend_used": "built-in image tool",
+    "tool_name": "image_gen__imagegen",
+    "mode": "generate",
+    "prompt_source": "/Users/renhaihua/03-IdeaProjects/aegis-mcp/docs/presentations/aegis-overview-v2/sample_prompt.txt",
+    "size": "16:9 landscape requested; actual pixel dimensions recorded in QA",
+    "quality": "built-in default; no quality parameter exposed",
+    "model": "built-in default; no model parameter exposed",
+    "approved_sample_path": "/Users/renhaihua/03-IdeaProjects/aegis-mcp/docs/presentations/aegis-overview-v2/origin_image/slide_01.png",
+    "input_context_preparation": "Text-only for sample. Inspect local style reference with view_image and pass referenced_image_paths for subsequent generation.",
+    "handoff_rule": "Use this same built-in image_gen__imagegen backend in generate mode; return a blocker if unavailable.",
+    "approval_basis": "Previously confirmed outline, style A and built-in backend; user explicitly waived further confirmations and now requested full regeneration using updated upstream skill.",
+    "original_generated_source": "/Users/renhaihua/.codex/generated_images/01a215b3-6edc-77e0-b96b-520043110c60/exec-57ff2677-a114-4a57-91c7-f7116061182f.png",
+    "actual_model": "not exposed by built-in tool; not asserted"
+  },
+  "approved_style_reference": {
+    "path": "/Users/renhaihua/03-IdeaProjects/aegis-mcp/docs/presentations/aegis-overview-v2/origin_image/slide_01.png",
+    "role": "sample slide style reference; review confirmation waived by user",
+    "fidelity": "match palette, typography and fine-line language only; do not copy its architecture layout or content"
+  },
+  "style": {
+    "name": "清爽专业风",
+    "visual_direction": "Clean enterprise governance deck, pure white, navy headings, teal/blue small accents, crisp thin rules, flat pale blue panels, no gradients, no cartoon symbols. Match updated sample typography, rigorous alignment and restrained framing. Vary composition per page.",
+    "color_palette": "white #FFFFFF, navy #153452, blue #2563EB, teal #0F766E, slate #475569, pale blue #F3F7FB",
+    "typography": "Clear Chinese sans-serif, bold concise headlines, readable short supporting lines. No decorative fonts.",
+    "texture_and_finish": "crisp flat presentation graphics, very fine lines and pale surfaces; no neon or photos"
+  },
+  "deck_context": {
+    "source_summary": "AegisMCP / 盾御 MCP 是企业 MCP 安全治理网关。核心为统一治理第三方 MCP 工具调用，包括身份与权限、限流策略、生产强制人批、输出脱敏和审计回放。内置运维交付仅为附带轻量插件。",
+    "core_claim": "为 AI Agent 访问企业系统建立统一的权限、审批与审计边界。",
+    "canonical_terms": [
+      "AegisMCP",
+      "盾御 MCP",
+      "MCP 安全治理",
+      "生产写操作强制人批",
+      "策略快照",
+      "Trace 回放"
+    ],
+    "maturity": "产品定位与能力规划；不宣称完整能力已上线。",
+    "market_claim_rule": "Only describe planned product choices and corresponding user value. No current competitor capability claims, market superiority, metrics or exclusivity."
+  },
+  "slides": [
+    {
+      "number": 1,
+      "title": "企业级 MCP 安全治理网关",
+      "role": "product architecture overview",
+      "intent": "治理管道与审计为主体，插件从属。",
+      "sample_approved": true,
+      "use_approved_style_reference": false,
+      "key_points": [
+        "鉴权授权、限流策略、生产审批、受控执行、输出脱敏",
+        "审计回放关联请求、策略快照、审批人与执行结果",
+        "访问可控、生产人批、决策可溯"
+      ],
+      "layout": {
+        "composition": "AI Agents → 五阶段统一治理管道 → 企业 MCP 工具；审计回放贯穿全程"
+      },
+      "local_context": {
+        "sample": "Regenerated from updated-skill sample_prompt.txt, parent visually checked. User waived further confirmation. Reuse final image without regeneration."
+      }
+    },
+    {
+      "number": 2,
+      "title": "面向企业生产操作的 MCP 治理层",
+      "role": "market differentiation and value proposition",
+      "intent": "以设计选择与企业价值阐述差异化，不做竞品绝对化对比。",
+      "key_points": [
+        "跨工具统一治理：第三方 MCP 共用权限、策略与审批；保留既有工具投资，治理规则保持一致。",
+        "生产操作保留决策权：生产写操作强制人批，企业 IM 交互审批；把关键操作决策交还给负责人。",
+        "审计解释为何放行：固化策略快照，关联审批与执行结果；还原动作、依据与责任链。",
+        "凭据与输出双向保护：托管上游凭据，控制调用范围与敏感输出；同时约束访问权限与数据外泄。"
+      ],
+      "local_context": {
+        "brand": "AegisMCP / 盾御 MCP",
+        "top_eyebrow": "差异化定位",
+        "subtitle": "统一治理入口，保留生产决策权，沉淀完整责任链",
+        "left_statement": [
+          "在既有 MCP 生态之上",
+          "建立企业治理边界"
+        ],
+        "left_small": "面向企业 AI Agent 接入生产系统",
+        "footer_left": "私有化部署 · 复用现有 MCP · 轻量插件扩展",
+        "footer_right": "产品定位与能力规划",
+        "exact_row_copy": [
+          {
+            "heading": "跨工具统一治理",
+            "mechanism": "第三方 MCP 共用权限、策略与审批",
+            "value": "保留既有工具投资，治理规则保持一致"
+          },
+          {
+            "heading": "生产操作保留决策权",
+            "mechanism": "生产写操作强制人批，企业 IM 交互审批",
+            "value": "把关键操作决策交还给负责人"
+          },
+          {
+            "heading": "审计解释为何放行",
+            "mechanism": "固化策略快照，关联审批与执行结果",
+            "value": "还原动作、依据与责任链"
+          },
+          {
+            "heading": "凭据与输出双向保护",
+            "mechanism": "托管上游凭据，控制调用范围与敏感输出",
+            "value": "同时约束访问权限与数据外泄"
+          }
+        ]
+      },
+      "layout": {
+        "composition": "Exactly one 16:9 final Chinese presentation page. Header top 22% with small AegisMCP / 盾御 MCP brand, a large dark navy main title, and concise subtitle. Main area: left 26% editorial thesis in large navy text, a small explanatory line, restrained teal rule, ample whitespace. Right 68% has four numbered horizontal editorial rows separated by fine slate rules. Each row has a clear heading and two supporting lines from exact_row_copy: mechanism in slate, user value in teal. Prefer typography to large icons; do not add large icons beside every row. Bottom footer has private-deployment/plugin-extension tags and product-planning label. Align header/footer margins with updated sample. Flat white/pale blue, thin fine lines, no gradient. No copy of sample pipeline layout.",
+        "variation_rule": "Do not copy slide 1 architecture pipeline or its four stage cards; use editorial left thesis and four right rows. Match sample palette, Chinese typography, thin lines and spacing.",
+        "spacing": "Comfortable outer margins, no text clipping or overlap, body text large enough for presentation.",
+        "content_priority": "Safety governance, production approval and audit dominate; deployment remains a tiny extension tag."
+      },
+      "visual_elements": {
+        "main_visual": "One editorial thesis and four structured differentiation rows. Use typography, fine divider lines and modest blue row identifiers. No giant icons.",
+        "supporting_elements": "Restrained teal value lines, thin blue/gray rules and whitespace; no fabricated charts or product screens."
+      },
+      "constraints": [
+        "Render exact_row_copy from local_context verbatim, with separate mechanism and value lines; do not print JSON keys or prompt metadata.",
+        "The final image must contain the specified brand, main title, subtitle, left_statement, four row headings and their mechanism/value text, and footer.",
+        "No market share, fabricated metrics, competitor logos, fake product screenshots, page numbers or watermarks.",
+        "Built-in deployment/failure-log feedback must never become a core differentiator.",
+        "Use only requested visible Chinese text and brand; do not add extra claims.",
+        "No paragraphs of tiny print. No giant shield or robot, no heavy rounded card grid.",
+        "Use sample only to match palette, type scale, crisp rules, margins and enterprise mood. The updated sample has no large decorative icons. Do not copy its pipeline or text."
+      ]
+    }
+  ],
+  "skill_source": {
+    "repository": "https://github.com/ningzimu/codex-ppt-skill",
+    "ref": "main",
+    "commit": "781c3cc1a29fe91bda3392b684d104a13342dace",
+    "skill_path": "skills/codex-ppt",
+    "selected_backend": "built-in image tool",
+    "actual_model": "not exposed by built-in tool",
+    "regenerate_all_slides": true,
+    "prior_confirmations": "Two pages, safety governance as core, style A, no further confirmation"
+  }
+}

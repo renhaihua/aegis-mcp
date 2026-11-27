@@ -1,0 +1,36 @@
+Use case: productivity-visual. Generate exactly ONE full-slide PowerPoint image. Landscape 16:9, high-resolution target 2560x1440 (actual available output is acceptable). This is a Chinese enterprise security product introduction, with all Chinese text natively rendered in the image. Single finished presentation page, not a screen photograph or mockup.
+
+VISUAL STYLE: 清爽专业风, white #FFFFFF, deep navy #153452, restrained blue #2563EB and teal #0F766E accents, slate #475569 secondary text, very pale blue #F3F7FB. Flat, sharp, editorial enterprise presentation with precise thin lines, generous whitespace and rigorous alignment. Large readable Chinese sans-serif comparable to Source Han Sans. No 3D elements, no cartoon robots, no giant shields, no gradients, no neon or decorative backgrounds. Minimal small outline symbols only when necessary. Prefer diagram structure over icons. No logos except the typographic product name.
+
+LAYOUT: Top 23% header with small product brand, large dark navy main title and restrained subtitle. Center 49% dominated by ONE clear left-to-right architecture diagram: narrow AI input at left, a broad outlined governance boundary in the center, enterprise MCP tools at right. The central governance boundary contains FIVE sequential stages in one horizontal row, with exact headings and short sublabels. Connect stages cleanly using fine arrows without crossing text. Below all stages, a teal full-width audit rail spans every stage, so audit is visibly cross-cutting. Bottom 21% has three open editorial columns, each with one bold value heading and one supporting sentence, not rounded heavy cards. Tiny subdued footer with light rule.
+
+EXACT VISIBLE COPY:
+Brand: "AegisMCP / 盾御 MCP"
+Title: "企业级 MCP 安全治理网关"
+Subtitle: "为 AI Agent 访问企业系统建立统一的权限、审批与审计边界"
+Left input: "AI Agents"
+Left sublabel: "统一 MCP 入口"
+Center boundary heading: "不可绕过的统一治理管道"
+Stage 1: "鉴权授权"
+Stage 1 sublabel: "身份 · 工具 · 环境"
+Stage 2: "限流策略"
+Stage 2 sublabel: "频率 · 预算 · 影响面"
+Stage 3: "生产审批"
+Stage 3 sublabel: "写操作强制人批"
+Stage 4: "受控执行"
+Stage 4 sublabel: "工具统一分发"
+Stage 5: "输出脱敏"
+Stage 5 sublabel: "敏感信息保护"
+Audit rail: "审计回放：请求 · 策略快照 · 审批人 · 执行结果"
+Right tools heading: "企业 MCP 工具"
+Right list: "数据库", "容器平台", "代码托管", "运维系统"
+Bottom heading 1: "访问可控"
+Bottom support 1: "最小权限授权，运行时限制调用与影响范围"
+Bottom heading 2: "生产人批"
+Bottom support 2: "企业 IM 交互审批，策略异常回退人工审批"
+Bottom heading 3: "决策可溯"
+Bottom support 3: "保留放行依据，按 Trace 关联调用与结果"
+Footer left: "轻量插件扩展：内置运维交付工具"
+Footer right: "产品定位与能力规划"
+
+CONSTRAINTS: Governance, production human approval and audit are the primary subject. The built-in deployment tool is only a tiny footer annotation, never a coequal product or main differentiator. Render every Chinese character accurately and legibly. Do not add a date, page number, watermark, metrics or competitor names. Do not print prompt labels such as Brand or Stage. Avoid huge icons, excessive bounding boxes, small crowded paragraphs, overlaps and clipping. Produce a polished final image with ample clear margins.

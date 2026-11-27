@@ -1,0 +1,44 @@
+[Unit]
+Description=AegisMCP Agent Node (%i)
+Documentation=https://github.com/aegis-mcp/aegis-mcp
+After=network-online.target
+Wants=network-online.target
+# 同一主机可实例化多个节点执行器：systemctl start aegis-agent@node1
+# 注意：多实例共用 /etc/aegis/aegis-agent.yaml 时会争用同一端口，
+# 如需单机多实例，请为每个实例准备独立配置（可用 drop-in 覆盖 ExecStart 的 -config 路径）。
+
+[Service]
+Type=simple
+
+# 运行身份：由 deploy/install.sh 创建的专用系统用户/组
+User=aegis
+Group=aegis
+
+# agent 会在配置文件同目录写入 agent.state.json 与 artifacts/，
+# 因此 /etc/aegis 需对 aegis 用户可写（install.sh 已设置目录属主）
+WorkingDirectory=/var/lib/aegis
+
+Environment=TZ=Asia/Shanghai
+Environment=HOME=/var/lib/aegis
+# agent 使用标准库 net/http，GIN_MODE 仅在与 Gin 生态组件共存时需要
+Environment=GIN_MODE=release
+
+ExecStart=/opt/aegis/aegis-agent -config /etc/aegis/aegis-agent.yaml
+
+Restart=always
+RestartSec=5
+
+LimitNOFILE=65535
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=aegis-agent-%i
+
+# ---- 基础安全加固 ----
+# 注意：agent 需要按 allowed_paths 读写业务目录并执行受控命令，
+# 因此不使用 ProtectSystem=strict（否则会阻断部署/重启所需的文件写入）。
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

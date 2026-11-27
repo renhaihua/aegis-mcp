@@ -1,0 +1,317 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"aegis-mcp/internal/gateway"
+	"aegis-mcp/internal/model"
+
+	"gorm.io/gorm"
+)
+
+var (
+	ErrApprovalNotFound    = errors.New("approval request not found")
+	ErrApprovalNotPending  = errors.New("approval request is no longer pending")
+	ErrApprovalExpired     = errors.New("approval request has expired")
+	ErrInvalidReviewAction = errors.New("decision must be 'approved' or 'rejected'")
+)
+
+// ApprovalListFilter filters approval requests for pagination.
+type ApprovalListFilter struct {
+	Status      string
+	Provider    string
+	Environment string
+	ToolName    string
+	TraceID     string
+	Page        int
+	PageSize    int
+}
+
+// ApprovalView enriches model.ApprovalRequest with reviewer username and parsed JSON fields.
+type ApprovalView struct {
+	model.ApprovalRequest
+	ReviewerName string         `json:"reviewer_name,omitempty"`
+	Arguments    map[string]any `json:"arguments,omitempty"`
+}
+
+// ApprovalService manages the full approval lifecycle, execution recovery, and expiry scanning.
+// It implements gateway.ApprovalHook.
+type ApprovalService struct {
+	db          *gorm.DB
+	gw          *gateway.Gateway
+	settingsSvc *SettingsService
+	nowFunc     func() time.Time
+}
+
+func NewApprovalService(db *gorm.DB, gw *gateway.Gateway, settingsSvc *SettingsService) *ApprovalService {
+	return &ApprovalService{
+		db:          db,
+		gw:          gw,
+		settingsSvc: settingsSvc,
+		nowFunc:     time.Now,
+	}
+}
+
+// CreatePending persists a new pending ApprovalRequest when Gateway intercepts a call.
+func (s *ApprovalService) CreatePending(_ context.Context, in gateway.ApprovalCreateInput) (uint, error) {
+	ttlHours := 24
+	if s.settingsSvc != nil {
+		if cfg, err := s.settingsSvc.Load(); err == nil && cfg.ApprovalTTLHours > 0 {
+			ttlHours = cfg.ApprovalTTLHours
+		}
+	}
+	expiresAt := s.nowFunc().Add(time.Duration(ttlHours) * time.Hour)
+	argsBytes, _ := json.Marshal(in.Arguments)
+
+	actorType := strings.TrimSpace(in.ActorType)
+	if actorType == "" {
+		actorType = "agent"
+	}
+
+	row := model.ApprovalRequest{
+		TraceID:        in.TraceID,
+		ActorType:      actorType,
+		ActorID:        in.ActorID,
+		ActorName:      in.ActorName,
+		Provider:       in.Provider,
+		Environment:    in.Environment,
+		ToolName:       in.ToolName,
+		ArgumentsJSON:  string(argsBytes),
+		Status:         "pending",
+		DecisionSource: "policy",
+		PolicyID:       in.PolicyID,
+		PolicySnapshot: in.PolicySnapshot,
+		ExpiresAt:      &expiresAt,
+	}
+	if err := s.db.Create(&row).Error; err != nil {
+		return 0, err
+	}
+	return row.ID, nil
+}
+
+// RecordAutoApproved writes an auto_approved record so all governed actions support one-screen replay.
+func (s *ApprovalService) RecordAutoApproved(_ context.Context, in gateway.ApprovalCreateInput, resultNote string) error {
+	argsBytes, _ := json.Marshal(in.Arguments)
+	actorType := strings.TrimSpace(in.ActorType)
+	if actorType == "" {
+		actorType = "agent"
+	}
+	row := model.ApprovalRequest{
+		TraceID:        in.TraceID,
+		ActorType:      actorType,
+		ActorID:        in.ActorID,
+		ActorName:      in.ActorName,
+		Provider:       in.Provider,
+		Environment:    in.Environment,
+		ToolName:       in.ToolName,
+		ArgumentsJSON:  string(argsBytes),
+		Status:         "auto_approved",
+		DecisionSource: "policy",
+		PolicyID:       in.PolicyID,
+		PolicySnapshot: in.PolicySnapshot,
+		ResultNote:     resultNote,
+	}
+	return s.db.Create(&row).Error
+}
+
+// GetStatus returns structured status info for the approval_status MCP tool.
+func (s *ApprovalService) GetStatus(_ context.Context, approvalID uint) (map[string]any, error) {
+	var row model.ApprovalRequest
+	if err := s.db.First(&row, approvalID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrApprovalNotFound
+		}
+		return nil, err
+	}
+	// Auto-expire on read if past ExpiresAt.
+	if row.Status == "pending" && row.ExpiresAt != nil && s.nowFunc().After(*row.ExpiresAt) {
+		row.Status = "expired"
+		_ = s.db.Model(&row).Update("status", "expired").Error
+	}
+	return map[string]any{
+		"approval_id":     row.ID,
+		"trace_id":        row.TraceID,
+		"status":          row.Status,
+		"provider":        row.Provider,
+		"environment":     row.Environment,
+		"tool_name":       row.ToolName,
+		"decision_source": row.DecisionSource,
+		"review_note":     row.ReviewNote,
+		"result_note":     row.ResultNote,
+		"expires_at":      row.ExpiresAt,
+		"updated_at":      row.UpdatedAt,
+	}, nil
+}
+
+// List queries approvals with optional filters and pagination.
+func (s *ApprovalService) List(f ApprovalListFilter) ([]ApprovalView, int64, error) {
+	if f.Page <= 0 {
+		f.Page = 1
+	}
+	if f.PageSize <= 0 || f.PageSize > 200 {
+		f.PageSize = 50
+	}
+
+	q := s.db.Model(&model.ApprovalRequest{})
+	if v := strings.TrimSpace(f.Status); v != "" {
+		q = q.Where("status = ?", v)
+	}
+	if v := strings.TrimSpace(f.Provider); v != "" {
+		q = q.Where("provider = ?", v)
+	}
+	if v := strings.TrimSpace(f.Environment); v != "" {
+		q = q.Where("environment = ?", v)
+	}
+	if v := strings.TrimSpace(f.ToolName); v != "" {
+		q = q.Where("tool_name LIKE ?", "%"+v+"%")
+	}
+	if v := strings.TrimSpace(f.TraceID); v != "" {
+		q = q.Where("trace_id = ?", v)
+	}
+
+	var total int64
+	if err := q.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+
+	var rows []model.ApprovalRequest
+	if err := q.Order("id DESC").Offset((f.Page - 1) * f.PageSize).Limit(f.PageSize).Find(&rows).Error; err != nil {
+		return nil, 0, err
+	}
+	return s.enrichViews(rows), total, nil
+}
+
+// Get returns a single enriched ApprovalView.
+func (s *ApprovalService) Get(id uint) (*ApprovalView, error) {
+	var row model.ApprovalRequest
+	if err := s.db.First(&row, id).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrApprovalNotFound
+		}
+		return nil, err
+	}
+	views := s.enrichViews([]model.ApprovalRequest{row})
+	return &views[0], nil
+}
+
+// Review approves or rejects a pending approval request.
+// On approval, it resumes tool execution via Gateway.ExecuteApproved and persists the result to ResultNote.
+func (s *ApprovalService) Review(ctx context.Context, id uint, reviewerID uint, decision, note, source string) (*ApprovalView, error) {
+	decision = strings.ToLower(strings.TrimSpace(decision))
+	if decision != "approved" && decision != "rejected" {
+		return nil, ErrInvalidReviewAction
+	}
+	if strings.TrimSpace(source) == "" {
+		source = "manual"
+	}
+
+	var row model.ApprovalRequest
+	if err := s.db.First(&row, id).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrApprovalNotFound
+		}
+		return nil, err
+	}
+	if row.Status != "pending" {
+		return nil, fmt.Errorf("%w (current status: %s)", ErrApprovalNotPending, row.Status)
+	}
+	if row.ExpiresAt != nil && s.nowFunc().After(*row.ExpiresAt) {
+		row.Status = "expired"
+		_ = s.db.Model(&row).Update("status", "expired").Error
+		return nil, ErrApprovalExpired
+	}
+
+	row.Status = decision
+	row.ReviewedBy = reviewerID
+	row.ReviewNote = strings.TrimSpace(note)
+	row.DecisionSource = source
+
+	if decision == "approved" && s.gw != nil {
+		var args map[string]any
+		_ = json.Unmarshal([]byte(row.ArgumentsJSON), &args)
+		execRes := s.gw.ExecuteApproved(ctx, gateway.CallRequest{
+			TraceID:     row.TraceID,
+			ActorType:   row.ActorType,
+			ActorID:     row.ActorID,
+			ActorName:   row.ActorName,
+			Provider:    row.Provider,
+			Environment: row.Environment,
+			ToolName:    row.ToolName,
+			Arguments:   args,
+		})
+		resBytes, _ := json.Marshal(execRes)
+		row.ResultNote = string(resBytes)
+	}
+
+	if err := s.db.Save(&row).Error; err != nil {
+		return nil, err
+	}
+	views := s.enrichViews([]model.ApprovalRequest{row})
+	return &views[0], nil
+}
+
+// ExpireStale marks all pending approvals past ExpiresAt as expired.
+func (s *ApprovalService) ExpireStale() (int64, error) {
+	now := s.nowFunc()
+	res := s.db.Model(&model.ApprovalRequest{}).
+		Where("status = ? AND expires_at IS NOT NULL AND expires_at < ?", "pending", now).
+		Update("status", "expired")
+	return res.RowsAffected, res.Error
+}
+
+// StartExpiryWorker runs ExpireStale every minute until ctx is cancelled.
+func (s *ApprovalService) StartExpiryWorker(ctx context.Context) {
+	go func() {
+		ticker := time.NewTicker(1 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				_, _ = s.ExpireStale()
+			}
+		}
+	}()
+}
+
+func (s *ApprovalService) enrichViews(rows []model.ApprovalRequest) []ApprovalView {
+	userIDs := make([]uint, 0)
+	seen := make(map[uint]struct{})
+	for _, r := range rows {
+		if r.ReviewedBy > 0 {
+			if _, ok := seen[r.ReviewedBy]; !ok {
+				seen[r.ReviewedBy] = struct{}{}
+				userIDs = append(userIDs, r.ReviewedBy)
+			}
+		}
+	}
+	userNames := make(map[uint]string)
+	if len(userIDs) > 0 {
+		var users []model.User
+		if err := s.db.Select("id", "username").Where("id IN ?", userIDs).Find(&users).Error; err == nil {
+			for _, u := range users {
+				userNames[u.ID] = u.Username
+			}
+		}
+	}
+
+	out := make([]ApprovalView, 0, len(rows))
+	for _, r := range rows {
+		var args map[string]any
+		if strings.TrimSpace(r.ArgumentsJSON) != "" {
+			_ = json.Unmarshal([]byte(r.ArgumentsJSON), &args)
+		}
+		out = append(out, ApprovalView{
+			ApprovalRequest: r,
+			ReviewerName:    userNames[r.ReviewedBy],
+			Arguments:       args,
+		})
+	}
+	return out
+}

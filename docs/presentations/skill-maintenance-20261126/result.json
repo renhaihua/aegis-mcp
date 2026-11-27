@@ -1,0 +1,65 @@
+{
+  "upstream_repo": "https://github.com/ningzimu/codex-ppt-skill",
+  "upstream_commit": "781c3cc1a29fe91bda3392b684d104a13342dace",
+  "remove_names": [
+    "artifact-template-western-institute",
+    "image-to-editable-ppt",
+    "ppt-master",
+    "ppt-page",
+    "pptx",
+    "qoderwork-ppt"
+  ],
+  "remove_paths": [
+    "/Users/renhaihua/.agents/skills/artifact-template-western-institute",
+    "/Users/renhaihua/.agents/skills/image-to-editable-ppt",
+    "/Users/renhaihua/.agents/skills/ppt-master",
+    "/Users/renhaihua/.agents/skills/ppt-page",
+    "/Users/renhaihua/.agents/skills/pptx",
+    "/Users/renhaihua/.agents/skills/qoderwork-ppt",
+    "/Users/renhaihua/.cc-switch/skills/pptx",
+    "/Users/renhaihua/.codex/skills/artifact-template-western-institute",
+    "/Users/renhaihua/.codex/skills/image-to-editable-ppt",
+    "/Users/renhaihua/.config/opencode/skills/pptx",
+    "/Users/renhaihua/.hermes/skills/ppt-master",
+    "/Users/renhaihua/.qoder/skills/ppt-master",
+    "/Users/renhaihua/.qoder-cn/skills/image-to-editable-ppt",
+    "/Users/renhaihua/.qoder-cn/skills/ppt-master",
+    "/Users/renhaihua/.qoder-cn/skills/qoderwork-ppt",
+    "/Users/renhaihua/.qoderwork/skills/pptx",
+    "/Users/renhaihua/.qoderworkcn/skills/qoderwork-ppt",
+    "/Users/renhaihua/.qwenworkcn/skills/ppt-master",
+    "/Users/renhaihua/.qwenworkcn/skills/pptx",
+    "/Users/renhaihua/.qwenworkcn/skills/qoderwork-ppt",
+    "/Users/renhaihua/.skills-manager/skills/artifact-template-western-institute",
+    "/Users/renhaihua/.skills-manager/skills/image-to-editable-ppt",
+    "/Users/renhaihua/.skills-manager/skills/pptx",
+    "/Users/renhaihua/.skills-manager/skills/qoderwork-ppt",
+    "/Users/renhaihua/.trae-cn/skills/ppt-page",
+    "/Users/renhaihua/.workbuddy/skills/ppt-master"
+  ],
+  "update_paths": [
+    "/Users/renhaihua/.agents/skills/codex-ppt",
+    "/Users/renhaihua/.qoder-cn/skills/codex-ppt",
+    "/Users/renhaihua/.qoderworkcn/skills/codex-ppt",
+    "/Users/renhaihua/.qwenworkcn/skills/codex-ppt"
+  ],
+  "backup": "/Users/renhaihua/.codex/skill-backups/aegis-ppt-refresh-20261126/skills-before.tar.gz",
+  "plugin_removed": "presentations@openai-primary-runtime",
+  "status": "verified",
+  "removed_path_count": 26,
+  "updated_copy_count": 4,
+  "source_file_hashes_match": true,
+  "removed_hub_entries": [
+    "artifact-template-western-institute",
+    "image-to-editable-ppt",
+    "pptx",
+    "qoderwork-ppt"
+  ],
+  "distribution_snapshots_appended": 1,
+  "post_checks": {
+    "removed_paths_absent": true,
+    "updated_files_match_upstream": true,
+    "presentations_plugin_disabled_and_cache_removed": true,
+    "codex_alias_valid": true
+  }
+}

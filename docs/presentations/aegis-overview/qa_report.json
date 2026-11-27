@@ -1,0 +1,48 @@
+{
+  "result": "passed",
+  "slides": 2,
+  "aspect_ratio": "16:9",
+  "backend": "built-in image tool / image_gen__imagegen",
+  "format": "one full-slide generated image per page; Chinese speaker notes embedded",
+  "visual_qa": "Both images visually inspected by parent; no observed garbled Chinese, clipping or layout overlap. Governance, production approval and audit are primary; deployment plugin is subordinate.",
+  "artifact_checks": [
+    {
+      "slide": 1,
+      "image": "origin_image/slide_01.png",
+      "pixels": [
+        1672,
+        941
+      ],
+      "embedded_image_exact_match": true,
+      "notes_characters": 306
+    },
+    {
+      "slide": 2,
+      "image": "origin_image/slide_02.png",
+      "pixels": [
+        1672,
+        941
+      ],
+      "embedded_image_exact_match": true,
+      "notes_characters": 312
+    }
+  ],
+  "zip_integrity": "passed",
+  "job_statuses": [
+    {
+      "slide": "slide_01",
+      "status": "accepted"
+    },
+    {
+      "slide": "slide_02",
+      "status": "recorded"
+    }
+  ],
+  "sample_approval": "User waived remaining confirmations; parent reviewed and reused first slide as sample.",
+  "pptx": "/Users/renhaihua/03-IdeaProjects/aegis-mcp/docs/presentations/aegis-overview/aegis-overview.pptx",
+  "pptx_bytes": 2731081,
+  "limitations": [
+    "Image-based slides; text and diagrams are not separately editable.",
+    "Product positioning and planned capabilities, not a claim that all functions are implemented."
+  ]
+}

@@ -1,0 +1,29 @@
+# Binaries
+bin/
+aegis-server
+aegis-agent
+aegis-server-*
+aegis-agent-*
+
+# Local configs & data
+aegis.yaml
+aegis-agent.yaml
+agent.state.json
+data/
+*.db
+*.db-shm
+*.db-wal
+*.log
+
+# Frontend
+web/node_modules/
+web/dist/
+
+# Build artifacts
+bin/
+dist/
+
+# IDE & OS
+.idea/
+.vscode/
+.DS_Store

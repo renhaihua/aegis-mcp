@@ -1,0 +1,30 @@
+{
+  "status": "completed",
+  "history": [
+    {
+      "from": "created",
+      "to": "jobs_prepared",
+      "at": "2026-11-26T03:10:32Z",
+      "note": "prepared slide prompt jobs"
+    },
+    {
+      "from": "jobs_prepared",
+      "to": "slides_dispatched",
+      "at": "2026-11-26T03:11:01Z",
+      "note": "all slide jobs dispatched"
+    },
+    {
+      "from": "slides_dispatched",
+      "to": "slides_recorded",
+      "at": "2026-11-26T03:11:59Z",
+      "note": "all slide images recorded"
+    },
+    {
+      "from": "slides_recorded",
+      "to": "completed",
+      "at": "2026-11-26T03:12:36Z",
+      "note": "All 2 slides regenerated with updated upstream skill; notes embedded; artifact and maintenance verification passed; see qa_report.json"
+    }
+  ],
+  "updated_at": "2026-11-26T03:12:36Z"
+}
