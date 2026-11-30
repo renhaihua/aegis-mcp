@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 
 	"aegis-mcp/internal/gateway"
+	"aegis-mcp/internal/im"
 	"aegis-mcp/internal/model"
 
 	"gorm.io/gorm"
@@ -91,6 +93,7 @@ func (s *ApprovalService) CreatePending(_ context.Context, in gateway.ApprovalCr
 	if err := s.db.Create(&row).Error; err != nil {
 		return 0, err
 	}
+	s.notifyIMPendingAsync(row, in.Reason)
 	return row.ID, nil
 }
 
@@ -252,6 +255,11 @@ func (s *ApprovalService) Review(ctx context.Context, id uint, reviewerID uint, 
 		return nil, err
 	}
 	views := s.enrichViews([]model.ApprovalRequest{row})
+	reviewerName := views[0].ReviewerName
+	if reviewerName == "" {
+		reviewerName = fmt.Sprintf("user#%d", reviewerID)
+	}
+	s.notifyIMStatusAsync(row.ID, decision, reviewerName)
 	return &views[0], nil
 }
 
@@ -314,4 +322,86 @@ func (s *ApprovalService) enrichViews(rows []model.ApprovalRequest) []ApprovalVi
 		})
 	}
 	return out
+}
+
+func (s *ApprovalService) activeIMAdapters() []im.Adapter {
+	if s.settingsSvc == nil {
+		return nil
+	}
+	cfg, err := s.settingsSvc.Load()
+	if err != nil {
+		return nil
+	}
+	var adapters []im.Adapter
+	if cfg.IM.Feishu.Enabled && strings.TrimSpace(cfg.IM.Feishu.WebhookURL) != "" {
+		adapters = append(adapters, im.NewFeishuAdapter(im.ChannelConfig{
+			WebhookURL: cfg.IM.Feishu.WebhookURL,
+			AppKey:     cfg.IM.Feishu.AppKey,
+			AppSecret:  cfg.IM.Feishu.AppSecret,
+		}))
+	}
+	if cfg.IM.DingTalk.Enabled && strings.TrimSpace(cfg.IM.DingTalk.WebhookURL) != "" {
+		adapters = append(adapters, im.NewDingTalkAdapter(im.ChannelConfig{
+			WebhookURL: cfg.IM.DingTalk.WebhookURL,
+			AppKey:     cfg.IM.DingTalk.AppKey,
+			AppSecret:  cfg.IM.DingTalk.AppSecret,
+		}))
+	}
+	if cfg.IM.WeCom.Enabled && strings.TrimSpace(cfg.IM.WeCom.WebhookURL) != "" {
+		adapters = append(adapters, im.NewWeComAdapter(im.ChannelConfig{
+			WebhookURL: cfg.IM.WeCom.WebhookURL,
+			AppKey:     cfg.IM.WeCom.AppKey,
+			AppSecret:  cfg.IM.WeCom.AppSecret,
+		}))
+	}
+	return adapters
+}
+
+func (s *ApprovalService) notifyIMPendingAsync(row model.ApprovalRequest, reason string) {
+	adapters := s.activeIMAdapters()
+	if len(adapters) == 0 {
+		return
+	}
+	summary := row.ArgumentsJSON
+	if len(summary) > 240 {
+		summary = summary[:240] + "..."
+	}
+	card := im.ApprovalCard{
+		ApprovalID:  row.ID,
+		TraceID:     row.TraceID,
+		ActorName:   row.ActorName,
+		Provider:    row.Provider,
+		Environment: row.Environment,
+		ToolName:    row.ToolName,
+		Summary:     summary,
+		RiskNotice:  reason,
+		ConsoleURL:  "http://127.0.0.1:8080",
+	}
+	for _, ad := range adapters {
+		adapter := ad
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			if _, err := adapter.SendApprovalCard(ctx, card); err != nil {
+				log.Printf("[approval-im] send %s card for approval #%d failed: %v", adapter.ChannelName(), row.ID, err)
+			}
+		}()
+	}
+}
+
+func (s *ApprovalService) notifyIMStatusAsync(approvalID uint, status, reviewer string) {
+	adapters := s.activeIMAdapters()
+	if len(adapters) == 0 {
+		return
+	}
+	for _, ad := range adapters {
+		adapter := ad
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			if err := adapter.UpdateApprovalStatus(ctx, fmt.Sprintf("%d", approvalID), status, reviewer); err != nil {
+				log.Printf("[approval-im] update %s status for approval #%d failed: %v", adapter.ChannelName(), approvalID, err)
+			}
+		}()
+	}
 }

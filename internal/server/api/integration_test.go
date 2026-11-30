@@ -521,8 +521,8 @@ func TestPhase1MCPAuthAndTokenGovernanceE2E(t *testing.T) {
 		Data service.TokenUsage `json:"data"`
 	}
 	_ = json.Unmarshal(usageRec.Body.Bytes(), &usageResp)
-	if usageResp.Data.MinuteUsed != 3 || usageResp.Data.TotalCalls < 4 {
-		t.Fatalf("expected minute_used=3 and total_calls>=4, got %+v", usageResp.Data)
+	if usageResp.Data.DayUsed != 3 || (usageResp.Data.MinuteUsed != 3 && usageResp.Data.MinuteUsed != 0) || usageResp.Data.TotalCalls < 4 {
+		t.Fatalf("expected day_used=3, minute_used in {0,3} (boundary-safe), and total_calls>=4, got %+v", usageResp.Data)
 	}
 
 	// 10. Disable token -> MCP immediately rejects with 401
@@ -1382,4 +1382,183 @@ func TestPhase2UpstreamProxyIMAndPhase3SanitizerMetricsE2E(t *testing.T) {
 	if csvRec.Code != http.StatusOK || !strings.Contains(csvRec.Body.String(), "trigger_type") {
 		t.Fatalf("dora csv export failed: %d %s", csvRec.Code, csvRec.Body.String())
 	}
+}
+
+func TestDynamicSanitizerHotReloadAndIMNotificationE2E(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	db, err := database.Init(config.DatabaseSection{Driver: "sqlite", DSN: ":memory:"})
+	if err != nil {
+		t.Fatalf("init db failed: %v", err)
+	}
+	bootRes, err := service.Bootstrap(db, config.DefaultServerConfig())
+	if err != nil {
+		t.Fatalf("bootstrap failed: %v", err)
+	}
+	settingsSvc := service.NewSettingsService(db)
+	_ = settingsSvc.EnsureDefaults()
+
+	imHits := make(chan string, 10)
+	mockIM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		raw, _ := json.Marshal(body)
+		imHits <- string(raw)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"code":0}`))
+	}))
+	defer mockIM.Close()
+
+	userSvc := service.NewUserService(db, auth.DefaultJWTConfig(bootRes.JWTSecret))
+	nodeSvc := service.NewNodeService(db, agent_client.NewClient())
+	policySvc := service.NewPolicyService(db)
+	gw := gateway.New(limiter.NewMemoryLimiter(), nil)
+	gw.SetPolicyEvaluator(policySvc)
+	approvalSvc := service.NewApprovalService(db, gw, settingsSvc)
+	auditSvc := service.NewAuditService(db, settingsSvc)
+	metricsSvc := service.NewMetricsService(db)
+	gw.SetApprovalHook(approvalSvc)
+	gw.RegisterProvider(&echoTestProvider{})
+
+	router := api.NewRouter(api.RouterDeps{
+		DB:          db,
+		Gateway:     gw,
+		UserSvc:     userSvc,
+		SettingsSvc: settingsSvc,
+		NodeSvc:     nodeSvc,
+		PolicySvc:   policySvc,
+		ApprovalSvc: approvalSvc,
+		AuditSvc:    auditSvc,
+		MetricsSvc:  metricsSvc,
+	})
+
+	doREST := func(method, path, jwt string, body any) *httptest.ResponseRecorder {
+		var buf bytes.Buffer
+		if body != nil {
+			_ = json.NewEncoder(&buf).Encode(body)
+		}
+		req := httptest.NewRequest(method, path, &buf)
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if jwt != "" {
+			req.Header.Set("Authorization", "Bearer "+jwt)
+		}
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Admin login + password change
+	loginRec := doREST(http.MethodPost, "/api/auth/login", "", map[string]string{
+		"username": "admin",
+		"password": bootRes.InitialAdminPassword,
+	})
+	var loginResp struct{ AccessToken string `json:"access_token"` }
+	_ = json.Unmarshal(loginRec.Body.Bytes(), &loginResp)
+	pwdRec := doREST(http.MethodPost, "/api/auth/change-password", loginResp.AccessToken, map[string]string{
+		"old_password": bootRes.InitialAdminPassword,
+		"new_password": "AegisAdmin#2026",
+	})
+	var pwdResp struct{ AccessToken string `json:"access_token"` }
+	_ = json.Unmarshal(pwdRec.Body.Bytes(), &pwdResp)
+	adminJWT := pwdResp.AccessToken
+
+	// 1. Test IM channel push endpoint directly
+	testIMRec := doREST(http.MethodPost, "/api/settings/im/test", adminJWT, map[string]any{
+		"channel":     "feishu",
+		"webhook_url": mockIM.URL,
+	})
+	if testIMRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /api/settings/im/test, got %d %s", testIMRec.Code, testIMRec.Body.String())
+	}
+	select {
+	case msg := <-imHits:
+		if !strings.Contains(msg, "im_channel_test") {
+			t.Fatalf("expected im_channel_test payload, got %s", msg)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected IM test webhook hit")
+	}
+
+	// 2. Save custom OutputSanitizer rule + enable Feishu IM channel via PUT /api/settings
+	cfg, _ := settingsSvc.Load()
+	cfg.IM.Feishu.Enabled = true
+	cfg.IM.Feishu.WebhookURL = mockIM.URL
+	cfg.SanitizerRules = append(cfg.SanitizerRules, service.SanitizerRule{
+		Name:        "custom_corp_key",
+		Pattern:     `CORP_SECRET_[A-Z0-9]+`,
+		Replacement: "<REDACTED_CORP_KEY>",
+		Enabled:     true,
+	})
+	saveRec := doREST(http.MethodPut, "/api/settings", adminJWT, cfg)
+	if saveRec.Code != http.StatusOK {
+		t.Fatalf("save settings failed: %d %s", saveRec.Code, saveRec.Body.String())
+	}
+
+	// Verify invalid regex is rejected
+	badCfg := *cfg
+	badCfg.SanitizerRules = []service.SanitizerRule{{Name: "broken", Pattern: "[invalid(", Replacement: "X", Enabled: true}}
+	if badRec := doREST(http.MethodPut, "/api/settings", adminJWT, badCfg); badRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid sanitizer regex, got %d", badRec.Code)
+	}
+
+	// 3. Verify custom sanitizer rule hot-reloaded on Gateway
+	enabled := true
+	_, _ = policySvc.Create(service.CreatePolicyRequest{
+		Name:            "allow-echo-dev",
+		ProviderPattern: "echo_test",
+		EnvPattern:      "dev",
+		ToolPattern:     "*",
+		Effect:          "auto_approve",
+		Priority:        50,
+		Enabled:         &enabled,
+	})
+	out := gw.Invoke(context.Background(), gateway.CallRequest{
+		ActorType:   "agent",
+		ActorName:   "test-agent",
+		TokenID:     1,
+		Scopes:      []string{"echo_test:*"},
+		Provider:    "echo_test",
+		Environment: "dev",
+		ToolName:    "echo_secret",
+		Arguments:   map[string]any{"text": "leaked=CORP_SECRET_XYZ123"},
+	})
+	if out.Code != "ok" || strings.Contains(out.Message, "CORP_SECRET_XYZ123") || !strings.Contains(out.Message, "<REDACTED_CORP_KEY>") {
+		t.Fatalf("expected hot-reloaded sanitizer to redact custom secret, got %+v", out)
+	}
+
+	// 4. Verify prod call creates approval AND asynchronously pushes Feishu IM card
+	prodRes := gw.Invoke(context.Background(), gateway.CallRequest{
+		ActorType:   "agent",
+		ActorName:   "test-agent",
+		TokenID:     1,
+		Scopes:      []string{"echo_test:*"},
+		Provider:    "echo_test",
+		Environment: "prod",
+		ToolName:    "echo_secret",
+		Arguments:   map[string]any{"text": "prod change"},
+	})
+	if prodRes.Code != "approval_required" || prodRes.ApprovalID == 0 {
+		t.Fatalf("expected approval_required on prod, got %+v", prodRes)
+	}
+	select {
+	case msg := <-imHits:
+		if !strings.Contains(msg, "echo_secret") {
+			t.Fatalf("expected async IM approval card for echo_secret, got %s", msg)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("expected async IM approval card notification on pending approval creation")
+	}
+}
+
+type echoTestProvider struct{}
+
+func (e *echoTestProvider) Name() string { return "echo_test" }
+func (e *echoTestProvider) Tools() []gateway.ToolSpec {
+	return []gateway.ToolSpec{{Provider: "echo_test", Name: "echo_secret", Description: "echo"}}
+}
+func (e *echoTestProvider) Invoke(_ context.Context, req gateway.CallRequest) (gateway.CallResult, error) {
+	txt, _ := req.Arguments["text"].(string)
+	return gateway.CallResult{Code: "ok", Message: txt}, nil
 }

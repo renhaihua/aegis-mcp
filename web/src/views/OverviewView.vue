@@ -18,6 +18,46 @@
       </div>
     </div>
 
+    <div class="p-5 rounded-xl bg-slate-900/70 border border-slate-800 space-y-4">
+      <div class="flex items-center justify-between">
+        <h2 class="text-sm font-medium text-slate-200">AI 自治与治理效能（近 30 天）</h2>
+        <router-link to="/audit" class="text-xs text-sky-400 hover:underline">查看完整 DORA 简报 →</router-link>
+      </div>
+      <div class="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
+        <div class="p-3 rounded-lg bg-slate-950 border border-slate-800">
+          <div class="text-slate-400">30 天总调用</div>
+          <div class="mt-1 text-lg font-semibold text-slate-100">{{ metrics.total_calls }}</div>
+        </div>
+        <div class="p-3 rounded-lg bg-slate-950 border border-slate-800">
+          <div class="text-slate-400">自治放行率</div>
+          <div class="mt-1 text-lg font-semibold text-emerald-400">{{ metrics.auto_approve_rate_pct }}%</div>
+        </div>
+        <div class="p-3 rounded-lg bg-slate-950 border border-slate-800">
+          <div class="text-slate-400">审批通过率</div>
+          <div class="mt-1 text-lg font-semibold text-sky-300">{{ metrics.approval_pass_pct }}%</div>
+        </div>
+        <div class="p-3 rounded-lg bg-slate-950 border border-slate-800">
+          <div class="text-slate-400">平均审批耗时</div>
+          <div class="mt-1 text-lg font-semibold text-amber-300">{{ formatDuration(metrics.avg_approval_duration_sec) }}</div>
+        </div>
+      </div>
+      <div v-if="metrics.top_blocked_tools.length > 0" class="pt-1">
+        <div class="text-xs text-slate-400 mb-2">高危拦截 TopN</div>
+        <div class="flex flex-wrap gap-2">
+          <n-tag
+            v-for="item in metrics.top_blocked_tools"
+            :key="item.action"
+            size="small"
+            type="warning"
+            :bordered="false"
+            class="font-mono"
+          >
+            {{ item.action }} · {{ item.count }} 次
+          </n-tag>
+        </div>
+      </div>
+    </div>
+
     <div class="p-5 rounded-xl bg-slate-900/70 border border-slate-800 space-y-3">
       <div class="flex items-center justify-between">
         <h2 class="text-sm font-medium text-slate-200">最近部署与快速回滚入口</h2>
@@ -47,7 +87,7 @@
 
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { apiFetch } from '../api/client'
+import { apiFetch, getToken } from '../api/client'
 
 interface OverviewData {
   pending_approvals: number
@@ -77,6 +117,27 @@ const overview = ref<OverviewData>({
   recent_deployments: [],
 })
 
+const metrics = ref<{
+  total_calls: number
+  auto_approve_rate_pct: number
+  approval_pass_pct: number
+  avg_approval_duration_sec: number
+  top_blocked_tools: Array<{ action: string; count: number }>
+}>({
+  total_calls: 0,
+  auto_approve_rate_pct: 0,
+  approval_pass_pct: 0,
+  avg_approval_duration_sec: 0,
+  top_blocked_tools: [],
+})
+
+function formatDuration(sec: number): string {
+  if (!sec || sec <= 0) return '-'
+  if (sec < 60) return `${sec.toFixed(1)}s`
+  if (sec < 3600) return `${(sec / 60).toFixed(1)}m`
+  return `${(sec / 3600).toFixed(1)}h`
+}
+
 const statCards = computed(() => [
   { label: '待审批动作', value: overview.value.pending_approvals, hint: '支持 Web 与 IM 卡片一键放行' },
   { label: '今日 AI 调用', value: overview.value.today_calls, hint: `自动放行率 ${overview.value.auto_approve_rate}%` },
@@ -92,10 +153,20 @@ const providersText = computed(() => (overview.value.providers || []).join(', ')
 const recentDeployments = computed(() => overview.value.recent_deployments || [])
 
 onMounted(async () => {
-  try {
-    overview.value = await apiFetch<OverviewData>('/api/overview')
-  } catch {
-    // Handled by apiFetch
+  if (!getToken()) return
+  const [ovRes, mRes] = await Promise.allSettled([
+    apiFetch<OverviewData>('/api/overview'),
+    apiFetch<{ data: typeof metrics.value }>('/api/metrics/summary'),
+  ])
+  if (ovRes.status === 'fulfilled') {
+    overview.value = ovRes.value
+  }
+  if (mRes.status === 'fulfilled' && mRes.value?.data) {
+    metrics.value = {
+      ...metrics.value,
+      ...mRes.value.data,
+      top_blocked_tools: mRes.value.data.top_blocked_tools || [],
+    }
   }
 })
 </script>

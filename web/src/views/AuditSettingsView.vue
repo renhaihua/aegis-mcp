@@ -110,35 +110,90 @@
       </n-tab-pane>
 
       <!-- Tab 3: IM 审批通道与脱敏 -->
-      <n-tab-pane name="im" tab="IM 审批通道与效能简报">
-        <div class="space-y-5 pt-2 max-w-3xl">
+      <n-tab-pane name="im" tab="IM 审批、脱敏与效能">
+        <div class="space-y-5 pt-2 max-w-4xl">
           <div v-if="settingsForm" class="p-5 rounded-xl bg-slate-900/70 border border-slate-800 space-y-4">
             <div class="text-sm font-medium text-slate-200">交互式审批通道（钉钉 / 飞书 / 企业微信）</div>
             <div class="grid grid-cols-1 gap-3 text-xs">
-              <div class="p-3 rounded-lg bg-slate-950 border border-slate-800 space-y-2">
-                <div class="flex items-center justify-between">
-                  <span class="font-medium text-slate-200">飞书交互卡片 (Feishu)</span>
-                  <n-switch size="small" v-model:value="settingsForm.im.feishu.enabled" />
+              <div
+                v-for="ch in imChannels"
+                :key="ch.key"
+                class="p-3.5 rounded-lg bg-slate-950 border border-slate-800 space-y-2.5"
+              >
+                <div class="flex items-center justify-between gap-2">
+                  <span class="font-medium text-slate-200">{{ ch.label }}</span>
+                  <div class="flex items-center gap-2">
+                    <n-button
+                      size="tiny"
+                      secondary
+                      type="info"
+                      :loading="testingIM === ch.key"
+                      @click="testIMPush(ch.key)"
+                    >
+                      测试推送
+                    </n-button>
+                    <n-switch size="small" v-model:value="settingsForm.im[ch.key].enabled" />
+                  </div>
                 </div>
-                <n-input v-model:value="settingsForm.im.feishu.webhook_url" size="small" placeholder="Feishu Bot Webhook URL" />
-              </div>
-              <div class="p-3 rounded-lg bg-slate-950 border border-slate-800 space-y-2">
-                <div class="flex items-center justify-between">
-                  <span class="font-medium text-slate-200">钉钉互动卡片 (DingTalk)</span>
-                  <n-switch size="small" v-model:value="settingsForm.im.dingtalk.enabled" />
+                <n-input
+                  v-model:value="settingsForm.im[ch.key].webhook_url"
+                  size="small"
+                  :placeholder="`${ch.short} Bot Webhook URL`"
+                />
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <n-input
+                    v-model:value="settingsForm.im[ch.key].app_key"
+                    size="small"
+                    placeholder="AppKey（可选）"
+                  />
+                  <n-input
+                    v-model:value="settingsForm.im[ch.key].app_secret"
+                    size="small"
+                    type="password"
+                    show-password-on="click"
+                    placeholder="AppSecret / 回调验签密钥（留空保持不变）"
+                  />
                 </div>
-                <n-input v-model:value="settingsForm.im.dingtalk.webhook_url" size="small" placeholder="DingTalk Bot Webhook URL" />
-              </div>
-              <div class="p-3 rounded-lg bg-slate-950 border border-slate-800 space-y-2">
-                <div class="flex items-center justify-between">
-                  <span class="font-medium text-slate-200">企业微信模板卡片 (WeCom)</span>
-                  <n-switch size="small" v-model:value="settingsForm.im.wecom.enabled" />
-                </div>
-                <n-input v-model:value="settingsForm.im.wecom.webhook_url" size="small" placeholder="WeCom Bot Webhook URL" />
               </div>
             </div>
             <div class="flex justify-end">
               <n-button size="small" type="primary" :loading="savingSettings" @click="saveSettings">保存 IM 通道配置</n-button>
+            </div>
+          </div>
+
+          <div v-if="settingsForm" class="p-5 rounded-xl bg-slate-900/70 border border-slate-800 space-y-4">
+            <div class="flex items-center justify-between gap-2">
+              <div>
+                <div class="text-sm font-medium text-slate-200">输出脱敏规则（Output Sanitizer）</div>
+                <div class="text-xs text-slate-400 mt-0.5">
+                  在所有 MCP 工具结果返回 AI Agent 前自动匹配正则并脱敏打码，保存后立即热生效。
+                </div>
+              </div>
+              <n-button size="tiny" secondary type="primary" @click="addSanitizerRule">+ 新增规则</n-button>
+            </div>
+            <div class="space-y-2.5 text-xs">
+              <div
+                v-for="(rule, idx) in settingsForm.sanitizer_rules"
+                :key="idx"
+                class="p-3 rounded-lg bg-slate-950 border border-slate-800 space-y-2"
+              >
+                <div class="flex flex-wrap items-center gap-2">
+                  <div class="w-40">
+                    <n-input v-model:value="rule.name" size="small" placeholder="规则名" />
+                  </div>
+                  <div class="flex-1 min-w-[180px]">
+                    <n-input v-model:value="rule.replacement" size="small" placeholder="替换文本" />
+                  </div>
+                  <div class="flex items-center gap-2 shrink-0">
+                    <n-switch size="small" v-model:value="rule.enabled" />
+                    <n-button size="tiny" quaternary type="error" @click="removeSanitizerRule(idx)">删除</n-button>
+                  </div>
+                </div>
+                <n-input v-model:value="rule.pattern" size="small" placeholder="正则表达式（Go RE2 语法）" class="font-mono" />
+              </div>
+            </div>
+            <div class="flex justify-end">
+              <n-button size="small" type="primary" :loading="savingSettings" @click="saveSettings">保存并热生效脱敏规则</n-button>
             </div>
           </div>
 
@@ -385,6 +440,13 @@ const allowedCmdsText = ref('')
 const blockedCmdsText = ref('')
 const savingSettings = ref(false)
 const applyingAgents = ref(false)
+const testingIM = ref('')
+
+const imChannels = [
+  { key: 'feishu', label: '飞书交互卡片 (Feishu)', short: 'Feishu' },
+  { key: 'dingtalk', label: '钉钉互动卡片 (DingTalk)', short: 'DingTalk' },
+  { key: 'wecom', label: '企业微信模板卡片 (WeCom)', short: 'WeCom' },
+]
 
 // RBAC state
 const users = ref<any[]>([])
@@ -463,9 +525,22 @@ async function fetchSettings() {
     if (!settingsForm.value.sso) {
       settingsForm.value.sso = {}
     }
+    if (!settingsForm.value.im) {
+      settingsForm.value.im = {}
+    }
+    for (const ch of imChannels) {
+      if (!settingsForm.value.im[ch.key]) {
+        settingsForm.value.im[ch.key] = { enabled: false, webhook_url: '', app_key: '', app_secret: '' }
+      }
+    }
+    if (!Array.isArray(settingsForm.value.sanitizer_rules)) {
+      settingsForm.value.sanitizer_rules = []
+    }
     for (const p of ssoProviders) {
       if (!settingsForm.value.sso[p.key]) {
-        settingsForm.value.sso[p.key] = { enabled: false }
+        settingsForm.value.sso[p.key] = { enabled: false, default_role: null }
+      } else if (!settingsForm.value.sso[p.key].default_role) {
+        settingsForm.value.sso[p.key].default_role = null
       }
     }
     allowedPathsText.value = (resp.data?.agent_security?.allowed_paths || []).join('\n')
@@ -507,6 +582,48 @@ async function applyToAgents() {
   } finally {
     applyingAgents.value = false
   }
+}
+
+async function testIMPush(channel: string) {
+  const chCfg = settingsForm.value?.im?.[channel] || {}
+  if (!chCfg.webhook_url?.trim()) {
+    message.warning(`请先填写 ${channel} 的 Webhook URL`)
+    return
+  }
+  testingIM.value = channel
+  try {
+    await apiFetch('/api/settings/im/test', {
+      method: 'POST',
+      body: JSON.stringify({
+        channel,
+        webhook_url: chCfg.webhook_url,
+        app_key: chCfg.app_key,
+        app_secret: chCfg.app_secret,
+      }),
+    })
+    message.success(`${channel} 测试审批卡片推送成功`)
+  } catch (err: any) {
+    message.error(err?.message || `${channel} 测试推送失败`)
+  } finally {
+    testingIM.value = ''
+  }
+}
+
+function addSanitizerRule() {
+  if (!settingsForm.value) return
+  if (!Array.isArray(settingsForm.value.sanitizer_rules)) {
+    settingsForm.value.sanitizer_rules = []
+  }
+  settingsForm.value.sanitizer_rules.push({
+    name: 'custom_rule',
+    pattern: '',
+    replacement: '<REDACTED>',
+    enabled: true,
+  })
+}
+
+function removeSanitizerRule(index: number) {
+  settingsForm.value?.sanitizer_rules?.splice(index, 1)
 }
 
 async function fetchRBAC() {

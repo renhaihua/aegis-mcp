@@ -77,6 +77,9 @@ func main() {
 	policySvc := service.NewPolicyService(db)
 	gw := gateway.New(lim, auditWriter)
 	gw.SetPolicyEvaluator(policySvc)
+	if rtCfg, err := settingsSvc.Load(); err == nil && len(rtCfg.SanitizerRules) > 0 {
+		gw.SetSanitizerRules(service.ToGatewaySanitizerRules(rtCfg.SanitizerRules))
+	}
 	approvalSvc := service.NewApprovalService(db, gw, settingsSvc)
 	auditSvc := service.NewAuditService(db, settingsSvc)
 	upstreamSvc := service.NewUpstreamService(db, gw, bootRes.JWTSecret)

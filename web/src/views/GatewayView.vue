@@ -1,13 +1,13 @@
 <template>
   <div class="space-y-5">
-    <div class="flex flex-wrap items-center justify-between gap-3">
-      <div>
+    <div class="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+      <div class="min-w-0 flex-1">
         <h2 class="text-base font-semibold text-slate-100">MCP 网关与上游代理（Upstream MCP Proxy）</h2>
         <p class="text-xs text-slate-400 mt-0.5">
           零侵入纳管第三方 MCP Server（Streamable HTTP / SSE），自动按 <code class="text-sky-300">&lt;server&gt;__&lt;tool&gt;</code> 命名空间隔离并穿透统一安全治理管道；上游凭据使用 AES-256-GCM 加密存储，永不暴露给 AI。
         </p>
       </div>
-      <n-button size="small" type="primary" @click="openCreateModal">+ 注册上游 MCP</n-button>
+      <n-button size="small" type="primary" class="shrink-0" @click="openCreateModal">+ 注册上游 MCP</n-button>
     </div>
 
     <!-- 内置 Provider 状态条 -->

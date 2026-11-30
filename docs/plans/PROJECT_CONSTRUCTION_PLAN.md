@@ -3,38 +3,37 @@
 - **文档分类**：计划类（`docs/plans/`）
 - **关联需求基线**：[PRODUCT_VISION_AND_PRD.md](../requirements/PRODUCT_VISION_AND_PRD.md)
 - **项目规范基线**：[AGENTS.md](../../AGENTS.md)
-- **文档版本**：v1.0
-- **制定日期**：2026-11-26
+- **文档版本**：v1.1
+- **制定日期**：2026-11-26（更新：2026-11-27）
 
 ---
 
 ## 一、现有建设进展全景盘点
 
-截至 2026-11-26，`aegis-mcp` 整体处于 **Phase 0（工程脚手架与基础设施底座）完成约 65%–70%** 的状态：仓库目录规范、编译链路、安全守卫与底层基础件均已跑通（`go test ./...` 30 项单测 100% 通过，`bin/aegis-server` 与 `bin/aegis-agent` 可正常构建），但**业务执行层、统一治理核心逻辑、Agent 执行器、IM 审批与前端 6 个业务页面仍处于骨架占位阶段**。
+截至 2026-11-27，`aegis-mcp` 已完成 **Phase 0、Phase 1、Phase 2、Phase 3 的全部代码研发与工程交付**（核心网关、Built-in Ops Runtime、Agent 执行器、Upstream MCP Proxy、IM 交互审批、Output Sanitizer 动态脱敏、SSO 单点登录、PostgreSQL + Redis 高可用支持、离线一键部署包、Docker 编排及 7 菜单极简 Web 控制台均已落地并接入测试）。仅余两项非代码/外部运营交付物待后续推进：**演示视频录制** 与 **3+ 外部种子团队试用验证**。
 
 ### 1.1 各模块成熟度矩阵
 
 | 模块 / 层级 | 代码位置 | 状态 | 完成度 | 已落地能力 | 当前核心缺口 |
 |---|---|---:|---:|---|---|
-| **工程规范与构建** | `AGENTS.md`、`Makefile`、`*.yaml.example` | ✅ 已完成 | 100% | 双端配置模板、交叉编译命令、产品红线约束 | 缺离线部署包打包脚本与快速上手指南 |
-| **安全守卫底座** | `internal/security/` | ✅ 已完成 | 100% | `PathGuard`、`CommandGuard`、`SQLGuard` 完整移植，23 个单测全绿 | 尚未在 `aegis-agent` 实际执行处理器与 `mysql_query` 中挂接调用 |
-| **数据层与核心模型** | `internal/database/`、`internal/model/` | ✅ 基础就绪 | 90% | 纯 Go SQLite（`WAL` + `busy_timeout=5000` + `foreign_keys=ON`）；14 张核心表 AutoMigrate 单测通过 | 缺 `DeployHistoryNode`（分批部署节点级状态明细）及启动种子初始化（默认 admin/roles/内置 prod 规则） |
-| **异步审计与限流** | `internal/audit/`、`internal/limiter/` | ✅ 底座就绪 | 85% | `TraceID`、基础 `Redact`、`TruncateUTF8`、非阻塞批写 `AsyncWriter[T]`、`MemoryLimiter`（分钟限流+日预算） | 缺 `AuditService` 查询/回放聚合/过期清理；缺动态脱敏引擎与 Redis Limiter |
-| **统一 MCP 网关** | `internal/gateway/`、`cmd/server/main.go` | 🟡 骨架占位 | 25% | Streamable HTTP `/mcp` + SSE `/sse` `/message` 挂载；`Invoke` 管道框架 + 限流 + `prod` 硬编码兜底；仅注册 `aegis_gateway_status` | 缺 HTTP/MCP Token 鉴权中间件、Scope 校验、Policy-as-Code 引擎、审批挂起与恢复执行、`UpstreamMCPProxy`、`OutputSanitizer`、`BuiltinOpsProvider` 真实工具 |
-| **节点执行器 Agent** | `internal/agent/`、`cmd/agent/main.go` | 🟡 骨架占位 | 15% | Bearer Token 常量时间鉴权、`/api/health`、`/api/capabilities` | 缺全部执行 handler（`exec`/`upload`/`chunk`/`assemble`/`file`/`dir`/`log/search`/`git`/`mvn`/`healthcheck`/`artifact`/`config` 热切换与 `agent.state.json`） |
-| **IM 交互审批** | `internal/im/adapter.go` | 🟡 仅接口 | 10% | `ApprovalCard` 数据结构与 `Adapter` 接口定义 | 缺钉钉/飞书/企微具体实现、卡片回调验签路由、审批人身份映射与超时扫描 |
-| **Server 业务与 API** | `internal/server/api/router.go` | 🟡 骨架占位 | 10% | `/api/health`、SPA 静态资源嵌入；7 模块路由均为 `emptyList` 占位 | 缺 `internal/auth/`（JWT+RBAC）、`internal/server/agent_client/`、全部 `internal/server/service/` |
-| **Web 控制台** | `web/src/` | 🟡 骨架占位 | 15% | Vue 3 + TS + Tailwind + Naive UI 暗色框架、7 菜单导航、`OverviewView` 骨架 | 其余 6 模块均指向 `ModuleView.vue` 占位页；缺登录/改密页、鉴权拦截与真实业务页面 |
+| **工程规范与构建** | `AGENTS.md`、`Makefile`、`deploy/`、`Dockerfile`、`docker-compose.yml` | ✅ 已完成 | 100% | 双端配置模板、交叉编译、离线部署包脚本（amd64/arm64）、Docker 编排与快速上手/Agent 接入指南 | — |
+| **安全守卫底座** | `internal/security/` | ✅ 已完成 | 100% | `PathGuard`、`CommandGuard`、`SQLGuard`、`AES-256-GCM` 凭据加密，全量挂接于 Agent、OpsProvider 与 UpstreamService | — |
+| **数据层与核心模型** | `internal/database/`、`internal/model/` | ✅ 已完成 | 100% | 纯 Go SQLite（`WAL` + `busy_timeout=5000` + `foreign_keys=ON`）及 PostgreSQL 支持；15 张核心表（含 `DeployHistoryNode`）与幂等启动种子 | — |
+| **异步审计与限流** | `internal/audit/`、`internal/limiter/` | ✅ 已完成 | 100% | `TraceID`、`AsyncWriter[T]`、`AuditService` 查询/回放/保留清理；`MemoryLimiter` 与 `RedisLimiter`（滑动窗口+日预算） | — |
+| **统一 MCP 网关** | `internal/gateway/`、`internal/server/ops_provider.go` | ✅ 已完成 | 100% | Streamable HTTP `/mcp` + SSE `/sse` `/message`；Token SHA-256 鉴权与 IP 锁定、Scope/Env 校验、熔断、Policy-as-Code 引擎、审批挂起与恢复、`UpstreamMCPProxy`、`OutputSanitizer` 热更新、`BuiltinOpsProvider` 15 工具 + 核心工具 | — |
+| **节点执行器 Agent** | `internal/agent/`、`cmd/agent/main.go` | ✅ 已完成 | 100% | Bearer Token 鉴权 + 全部执行 handler（`exec`/`upload`/`chunk`/`assemble`/`file`/`dir`/`log/search`/`log/tail-errors`/`git`/`mvn`/`healthcheck`/`artifact`/`config` 热切换） | — |
+| **IM 交互审批与 SSO** | `internal/im/`、`internal/sso/` | ✅ 已完成 | 100% | 钉钉/飞书/企微审批卡片异步推送（3 次重试）、测试推送、回调验签与审批人身份映射；OIDC/飞书/钉钉 SSO 单点登录 | — |
+| **Server 业务与 API** | `internal/server/api/`、`internal/server/service/`、`internal/auth/` | ✅ 已完成 | 100% | JWT + RBAC 中间件、7 模块完整 REST API、Metrics/DORA 统计与 CSV 导出、AgentClient 全链路审计 | — |
+| **Web 控制台** | `web/src/` | ✅ 已完成 | 100% | Vue 3 + TS + Tailwind + Naive UI 暗色/浅色双主题；登录/首次改密/SSO 回调及完整 7 菜单业务页面（含 AI 自治看板、一屏回放、脱敏规则热管理、IM 测试推送） | — |
 
-### 1.2 当前基线与关键技术债
+### 1.2 当前基线与剩余非代码项
 
 1. **已验证的工程基线**：
-   - `go test -v ./...` 全部通过（`internal/audit` 4、`internal/database` 1、`internal/gateway` 1、`internal/limiter` 1、`internal/security` 23）。
+   - 全部 Go 单元测试与集成测试（`go vet ./... && go test ./...`）及前端 TypeScript/Vite 构建（`vue-tsc --noEmit && vite build`）全绿通过。
    - 前端 `web/dist` 已通过 `//go:embed all:dist` 嵌入 `aegis-server` 单二进制。
-2. **需在早期消除的关键技术债**：
-   - **MCP 端点无鉴权**：当前 `/mcp`、`/sse`、`/message` 直接裸暴露在 `:9090`，未接入 `AgentToken` 校验与 IP 失败锁定。
-   - **模型粒度缺口**：`DeployHistory` 仅记录整次流水线状态，尚无 `DeployHistoryNode` 明细表，无法支撑多节点分批部署（首批验证 → 暂停 → 续跑）及单节点健康检查状态追踪。
-   - **Web/REST 无认证**：当前 `/api/*` 未接入 JWT 认证与 RBAC 权限中间件，需在 Phase 0 收尾阶段率先补齐。
+2. **剩余非代码交付项**：
+   - 演示视频录制（媒体交付物，需人工录制）。
+   - 至少 3 个外部种子团队在测试/预发环境试用验证。
 
 ---
 

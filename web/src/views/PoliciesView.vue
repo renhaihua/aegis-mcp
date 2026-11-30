@@ -1,8 +1,8 @@
 <template>
   <div class="space-y-5">
     <!-- 顶部标题与操作 -->
-    <div class="flex flex-wrap items-center justify-between gap-3">
-      <div>
+    <div class="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+      <div class="min-w-0 flex-1">
         <h2 class="text-base font-semibold text-slate-100">Policy-as-Code 安全策略</h2>
         <p class="text-xs text-slate-400 mt-0.5">
           基于内存热更新缓存（评估延迟 &lt; 10ms），按 <span class="text-rose-300 font-medium">deny</span> &gt;
@@ -10,7 +10,7 @@
           <span class="text-emerald-300 font-medium">auto_approve</span> 优先级决策；未命中默认人工审批，生产强制人工审批规则永久锁定不可覆盖。
         </p>
       </div>
-      <div class="flex items-center gap-2">
+      <div class="flex items-center gap-2 shrink-0">
         <n-button size="small" secondary type="info" @click="openSimulator">
           策略模拟测算 (Dry-Run)
         </n-button>
@@ -55,17 +55,17 @@
         <div class="text-xs text-slate-500">点击右上角「新建策略」配置自动化放行或高危拦截规则。</div>
       </div>
       <div v-else class="overflow-x-auto">
-        <table class="w-full text-left text-sm">
-          <thead class="bg-slate-900/90 border-b border-slate-800 text-xs text-slate-400">
+        <table class="w-full text-left text-xs">
+          <thead class="bg-slate-900/90 border-b border-slate-800 text-slate-400">
             <tr>
-              <th class="px-4 py-3 font-medium whitespace-nowrap">优先级</th>
-              <th class="px-4 py-3 font-medium whitespace-nowrap min-w-[220px]">策略名称</th>
-              <th class="px-4 py-3 font-medium whitespace-nowrap min-w-[220px]">匹配维度 (Provider / Env / Tool)</th>
-              <th class="px-4 py-3 font-medium whitespace-nowrap min-w-[140px]">命令前缀 / 时间窗</th>
-              <th class="px-4 py-3 font-medium whitespace-nowrap">决策效果</th>
-              <th class="px-4 py-3 font-medium whitespace-nowrap">Dry-Run</th>
-              <th class="px-4 py-3 font-medium whitespace-nowrap">状态</th>
-              <th class="px-4 py-3 font-medium whitespace-nowrap text-right">操作</th>
+              <th class="px-3 py-2.5 font-medium whitespace-nowrap">优先级</th>
+              <th class="px-3 py-2.5 font-medium">策略名称</th>
+              <th class="px-3 py-2.5 font-medium whitespace-nowrap">匹配维度</th>
+              <th class="px-3 py-2.5 font-medium whitespace-nowrap">命令 / 时间窗</th>
+              <th class="px-3 py-2.5 font-medium whitespace-nowrap">决策效果</th>
+              <th class="px-3 py-2.5 font-medium whitespace-nowrap">Dry-Run</th>
+              <th class="px-3 py-2.5 font-medium whitespace-nowrap">状态</th>
+              <th class="px-3 py-2.5 font-medium whitespace-nowrap text-right">操作</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-slate-800/70">
@@ -74,22 +74,22 @@
               :key="p.id"
               :class="p.builtin ? 'bg-amber-500/5 hover:bg-amber-500/10' : 'hover:bg-slate-800/30'"
             >
-              <td class="px-4 py-3 whitespace-nowrap">
+              <td class="px-3 py-2.5 whitespace-nowrap">
                 <span
-                  class="inline-flex items-center px-2 py-0.5 rounded font-mono text-xs"
+                  class="inline-flex items-center px-1.5 py-0.5 rounded font-mono text-xs"
                   :class="p.builtin ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30' : 'bg-slate-800 text-slate-300'"
                 >
                   {{ p.priority }}
                 </span>
               </td>
-              <td class="px-4 py-3 min-w-[220px]">
+              <td class="px-3 py-2.5 max-w-[220px]">
                 <div class="flex flex-wrap items-center gap-1.5">
                   <span class="font-medium text-slate-100 leading-snug">{{ p.name }}</span>
-                  <n-tag v-if="p.builtin" size="tiny" type="warning" :bordered="false" class="shrink-0">内置锁定</n-tag>
+                  <n-tag v-if="p.builtin" size="tiny" type="warning" :bordered="false" class="shrink-0">内置</n-tag>
                 </div>
               </td>
-              <td class="px-4 py-3">
-                <div class="flex flex-wrap items-center gap-1.5 font-mono text-xs">
+              <td class="px-3 py-2.5 whitespace-nowrap">
+                <div class="flex items-center gap-1 font-mono text-[11px]">
                   <span class="px-1.5 py-0.5 rounded bg-slate-800/90 text-sky-300" title="Provider">
                     {{ p.provider_pattern || '*' }}
                   </span>
@@ -107,26 +107,26 @@
                   </span>
                 </div>
               </td>
-              <td class="px-4 py-3 text-xs">
-                <div class="space-y-1">
+              <td class="px-3 py-2.5 text-xs">
+                <div class="space-y-0.5">
                   <div v-if="p.command_prefixes && p.command_prefixes.length > 0" class="flex flex-wrap gap-1">
                     <n-tag v-for="cmd in p.command_prefixes" :key="cmd" size="tiny" type="info" :bordered="false" class="font-mono">
                       {{ cmd }}
                     </n-tag>
                   </div>
-                  <div v-else class="text-slate-500">命令不限</div>
+                  <div v-else class="text-slate-500">不限</div>
                   <div v-if="p.time_window" class="font-mono text-[11px] text-sky-300">
-                    时间窗：{{ p.time_window }}
+                    {{ p.time_window }}
                   </div>
                 </div>
               </td>
-              <td class="px-4 py-3 whitespace-nowrap">
+              <td class="px-3 py-2.5 whitespace-nowrap">
                 <n-tag size="small" :bordered="false" :type="effectTagType(p.effect)">
                   {{ effectLabel(p.effect) }}
                 </n-tag>
               </td>
-              <td class="px-4 py-3 whitespace-nowrap">
-                <div class="flex items-center gap-1.5">
+              <td class="px-3 py-2.5 whitespace-nowrap">
+                <div class="flex items-center gap-1">
                   <n-switch
                     size="small"
                     :value="p.dry_run"
@@ -134,11 +134,10 @@
                     :loading="togglingDryRunId === p.id"
                     @update:value="(val: boolean) => handleToggleDryRun(p, val)"
                   />
-                  <span v-if="p.dry_run" class="text-[11px] text-sky-300">试运行</span>
                 </div>
               </td>
-              <td class="px-4 py-3 whitespace-nowrap">
-                <div class="flex items-center gap-1.5">
+              <td class="px-3 py-2.5 whitespace-nowrap">
+                <div class="flex items-center gap-1">
                   <n-switch
                     size="small"
                     :value="p.enabled"
@@ -146,13 +145,11 @@
                     :loading="togglingStatusId === p.id"
                     @update:value="(val: boolean) => handleToggleStatus(p, val)"
                   />
-                  <n-tag v-if="p.enabled" size="tiny" type="success" :bordered="false">启用</n-tag>
-                  <n-tag v-else size="tiny" type="default" :bordered="false">停用</n-tag>
                 </div>
               </td>
-              <td class="px-4 py-3 text-right whitespace-nowrap">
-                <span v-if="p.builtin" class="text-xs text-amber-400/80">受保护 · 不可修改</span>
-                <div v-else class="space-x-2">
+              <td class="px-3 py-2.5 text-right whitespace-nowrap">
+                <span v-if="p.builtin" class="text-[11px] text-amber-400/80">受保护锁定</span>
+                <div v-else class="space-x-1.5">
                   <n-button size="tiny" type="info" secondary @click="openEditModal(p)">编辑</n-button>
                   <n-popconfirm positive-text="确认删除" negative-text="取消" @positive-click="handleDelete(p)">
                     <template #trigger>

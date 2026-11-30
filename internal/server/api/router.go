@@ -50,7 +50,7 @@ func NewRouter(deps RouterDeps) *gin.Engine {
 		ssoH = NewSSOHandler(deps.SSOService)
 	}
 	nodeH := NewNodeHandler(deps.NodeSvc)
-	settingsH := NewSettingsHandler(deps.SettingsSvc, deps.NodeSvc)
+	settingsH := NewSettingsHandler(deps.SettingsSvc, deps.NodeSvc, deps.Gateway)
 	var tokenH *TokenHandler
 	if deps.TokenSvc != nil {
 		tokenH = NewTokenHandler(deps.TokenSvc)
@@ -297,6 +297,7 @@ func NewRouter(deps RouterDeps) *gin.Engine {
 			protected.GET("/settings", middleware.RequirePermission(deps.UserSvc, "settings:read"), settingsH.Get)
 			protected.PUT("/settings", middleware.RequirePermission(deps.UserSvc, "settings:write"), settingsH.Update)
 			protected.POST("/settings/apply-to-agents", middleware.RequirePermission(deps.UserSvc, "settings:write"), settingsH.ApplyToAgents)
+			protected.POST("/settings/im/test", middleware.RequirePermission(deps.UserSvc, "settings:write"), settingsH.TestIMChannel)
 
 			protected.GET("/roles", middleware.RequirePermission(deps.UserSvc, "settings:read"), func(c *gin.Context) {
 				roles, err := deps.UserSvc.ListRoles()

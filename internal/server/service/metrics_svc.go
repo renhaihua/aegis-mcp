@@ -14,14 +14,15 @@ import (
 
 // MetricsSummary aggregates AI Autonomy KPIs and lightweight DORA Delivery Brief.
 type MetricsSummary struct {
-	TotalCalls         int64            `json:"total_calls"`
-	AutoApprovedCalls  int64            `json:"auto_approved_calls"`
-	AutoApproveRatePct float64          `json:"auto_approve_rate_pct"`
-	ApprovalTotal      int64            `json:"approval_total"`
-	ApprovalPassed     int64            `json:"approval_passed"`
-	ApprovalPassPct    float64          `json:"approval_pass_pct"`
-	TopBlockedTools    []ToolBlockCount `json:"top_blocked_tools"`
-	DORA               DORABrief        `json:"dora"`
+	TotalCalls             int64            `json:"total_calls"`
+	AutoApprovedCalls      int64            `json:"auto_approved_calls"`
+	AutoApproveRatePct     float64          `json:"auto_approve_rate_pct"`
+	ApprovalTotal          int64            `json:"approval_total"`
+	ApprovalPassed         int64            `json:"approval_passed"`
+	ApprovalPassPct        float64          `json:"approval_pass_pct"`
+	AvgApprovalDurationSec float64          `json:"avg_approval_duration_sec"`
+	TopBlockedTools        []ToolBlockCount `json:"top_blocked_tools"`
+	DORA                   DORABrief        `json:"dora"`
 }
 
 type ToolBlockCount struct {
@@ -67,11 +68,28 @@ func (s *MetricsService) GetSummary(days int) (*MetricsSummary, error) {
 	if out.ApprovalTotal > 0 {
 		out.ApprovalPassPct = float64(out.ApprovalPassed*10000/out.ApprovalTotal) / 100.0
 	}
+	var reviewedRows []model.ApprovalRequest
+	_ = s.db.Select("created_at, updated_at").
+		Where("status IN ? AND created_at >= ?", []string{"approved", "rejected"}, since).
+		Find(&reviewedRows).Error
+	if len(reviewedRows) > 0 {
+		var totalSec float64
+		var count int
+		for _, r := range reviewedRows {
+			if !r.UpdatedAt.Before(r.CreatedAt) {
+				totalSec += r.UpdatedAt.Sub(r.CreatedAt).Seconds()
+				count++
+			}
+		}
+		if count > 0 {
+			out.AvgApprovalDurationSec = float64(int((totalSec/float64(count))*100)) / 100.0
+		}
+	}
 
 	var topBlocked []ToolBlockCount
 	_ = s.db.Model(&model.AuditLog{}).
 		Select("action, COUNT(*) as count").
-		Where("decision IN ? AND created_at >= ?", []string{"denied", "rate_limited", "approval_required"}, since).
+		Where("kind IN ? AND decision IN ? AND created_at >= ?", []string{"mcp_tool", "upstream_mcp"}, []string{"denied", "rate_limited", "approval_required"}, since).
 		Group("action").
 		Order("count DESC").
 		Limit(5).

@@ -3,9 +3,11 @@ package service
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 
+	"aegis-mcp/internal/gateway"
 	"aegis-mcp/internal/model"
 
 	"gorm.io/gorm"
@@ -88,9 +90,12 @@ func DefaultRuntimeSettings() RuntimeSettings {
 		ArtifactRetention: 5,
 		AuditRetentionDay: 90,
 		SanitizerRules: []SanitizerRule{
-			{Name: "bearer_token", Pattern: `(?i)bearer\s+[A-Za-z0-9\-._~+/]+=*`, Replacement: "Bearer <REDACTED>", Enabled: true},
-			{Name: "password_kv", Pattern: `(?i)(password|passwd|pwd)\s*[:=]\s*[^\s,"']+`, Replacement: "$1=<REDACTED>", Enabled: true},
+			{Name: "bearer_jwt", Pattern: `(?i)bearer\s+[A-Za-z0-9\-._~+/]+=*`, Replacement: "Bearer <REDACTED>", Enabled: true},
+			{Name: "jwt_raw", Pattern: `eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`, Replacement: "<REDACTED_JWT>", Enabled: true},
+			{Name: "password_kv", Pattern: `(?i)(password|passwd|pwd|secret|api_key|access_key)\s*[:=]\s*[^\s,"'\}]+`, Replacement: "$1=<REDACTED>", Enabled: true},
 			{Name: "dsn_secret", Pattern: `(?i)(mysql|postgres|postgresql|redis|mongodb)://[^:\s]+:[^@\s]+@`, Replacement: "$1://<REDACTED>@", Enabled: true},
+			{Name: "cn_mobile", Pattern: `\b1[3-9]\d{9}\b`, Replacement: "<REDACTED_PHONE>", Enabled: true},
+			{Name: "cn_idcard", Pattern: `\b[1-9]\d{5}(19|20)\d{2}(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])\d{3}[\dXx]\b`, Replacement: "<REDACTED_IDCARD>", Enabled: true},
 		},
 		IM:  IMSettings{},
 		SSO: SSOSettings{},
@@ -108,6 +113,20 @@ func DefaultRuntimeSettings() RuntimeSettings {
 			ChunkMaxMB: 32,
 		},
 	}
+}
+
+// ToGatewaySanitizerRules converts persisted SanitizerRules to gateway OutputSanitizer config.
+func ToGatewaySanitizerRules(rules []SanitizerRule) []gateway.SanitizerRuleConfig {
+	out := make([]gateway.SanitizerRuleConfig, 0, len(rules))
+	for _, r := range rules {
+		out = append(out, gateway.SanitizerRuleConfig{
+			Name:        r.Name,
+			Pattern:     r.Pattern,
+			Replacement: r.Replacement,
+			Enabled:     r.Enabled,
+		})
+	}
+	return out
 }
 
 // SettingsService manages typed runtime settings persisted in system_configs.
@@ -223,6 +242,14 @@ func (s *SettingsService) Save(in RuntimeSettings) (*RuntimeSettings, error) {
 	}
 	if err := validateSSODefaultRole(in.SSO.OIDC, in.SSO.Feishu, in.SSO.DingTalk); err != nil {
 		return nil, err
+	}
+	for i, r := range in.SanitizerRules {
+		if strings.TrimSpace(r.Pattern) == "" {
+			continue
+		}
+		if _, err := regexp.Compile(r.Pattern); err != nil {
+			return nil, fmt.Errorf("invalid sanitizer rule %q regex (#%d): %w", r.Name, i+1, err)
+		}
 	}
 
 	// Preserve existing IM and SSO secrets when incoming secret fields are empty.
