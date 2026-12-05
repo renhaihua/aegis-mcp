@@ -131,6 +131,25 @@ all coverage gates passed
 5. `pipeline_rollback` → 审批 → `rollback succeeded`，`trigger_type=rollback`、`status=success`、sha256 复核一致。
 6. 直接向已存在目录上传 → 400 拒绝，目录内容不变。
 
+### 四之二、最终二进制复核（提交后复跑）
+
+修复提交 `ff66f07`（`fix/production-readiness`，144 files changed / +10,477 / -837）之后，用 `go build` 重新产出的最终二进制（server 58,151,010 B、agent 11,001,474 B）在**全新数据库**上完整复跑，结论一致：
+
+| 复核项 | 结果 |
+|---|---|
+| 启动主密钥 | 使用 `AEGIS_MASTER_KEY`，日志无临时密钥 WARNING |
+| 首次登录 | 从日志取随机口令 → 强制改密 → 新 Token 可用（`tv:1`） |
+| 建资源 | node / repository / pipeline / token 全部 `201` |
+| Golden Loop | `pipeline_run` → `approval_required` → 审批 → `pipeline success`、`verified: True`、`artifact_name: app.bin` |
+| 部署后置态 | `deploy/` 仅 `app.bin`（`binary-v2`）；`repo/` 保持目录结构 |
+| 回滚 | 审批 `pipeline_rollback` → `rollback succeeded`、`trigger_type=rollback`、sha256 复核一致 |
+| 安全回归 9 项 | 全部通过（`?token=` 401、无鉴权 401、伪造回调 403、4 个安全响应头、16 工具且 `mysql_query` 不存在、环境伪造被覆盖为 `approval_required`、跨 Token 读审批被拒、`enc:v1:` 落库、目录上传 400） |
+| 审批 CAS 并发 | 10 并发 review → 恰好 `1 × 200` + `9 × 409` |
+| 主密钥错配 | 用错误 `AEGIS_MASTER_KEY` 重启 → `exit=1`，日志含 `does not match the key that encrypted the stored secret`；换回正确密钥 → `health=200` |
+| Agent 环境变量覆盖 | 配置仍为占位 Token 时 `exit=1`；注入 `AEGIS_AGENT_TOKEN` 后正常启动，`health=200` |
+
+> 说明：回滚首次误审了 `approval_id=2`（该 id 属于安全回归第 6 项触发的 `execute_command` 审批，`result_note` 为 `exit_code: 0`），核对审批列表后改为 `approval_id=3`（`pipeline_rollback`）执行，结果正确。这从侧面验证了"按 tool_name 区分审批"的行为符合预期。
+
 ---
 
 ## 五、残余风险与上线前置条件
@@ -200,3 +219,16 @@ cd web && npx vue-tsc --noEmit && npm run build
 原计划 §6 的 Go/No-Go 清单全部满足（PG/Redis 集成测试 0 skip 已在本次复审补齐；交付链路的 D-01/D-02 两处阻断问题也已修复）。
 
 **AegisMCP 当前版本达到生产可用门槛**，建议以 `fix/production-readiness` 分支合入 `dev`，并按第五节完成生产环境 TLS 与多节点拓扑的部署侧确认。
+
+### 交付物
+
+| 项 | 位置 |
+|---|---|
+| 修复分支 | `fix/production-readiness`（起点 `a2ad667`） |
+| 修复提交 | `ff66f07` — `fix(security): close P0 audit findings and reach production readiness`（144 files / +10,477 / -837） |
+| 执行计划（含实施状态） | [`PRODUCTION_READINESS_FIX_PLAN.md`](./PRODUCTION_READINESS_FIX_PLAN.md) v1.1 |
+| 详细技术设计 | [`REMEDIATION_DESIGN_PLAN.md`](./REMEDIATION_DESIGN_PLAN.md) v1.0 |
+| 本复审报告 | [`PRODUCTION_READINESS_REAUDIT.md`](./PRODUCTION_READINESS_REAUDIT.md) v1.0 |
+| 覆盖率门禁脚本 | `scripts/check_coverage.sh` |
+| CI | `.github/workflows/ci.yml`（vet / test -race / 覆盖率门禁 / 双端构建 / 前端类型检查与构建） |
+| 交付包 | `make package VERSION=x.y.z` → `dist/aegis-mcp-<ver>-linux-{amd64,arm64}.tar.gz` + `checksums.txt` |
