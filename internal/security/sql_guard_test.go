@@ -178,6 +178,20 @@ func TestSQLGuardWholeWordMatching(t *testing.T) {
 	}
 }
 
+func TestSQLGuardRejectsExecutableComments(t *testing.T) {
+	g := NewSQLGuard()
+	denied := []string{
+		"/*!50000 DROP TABLE users */",
+		"SELECT 1; /*!50000 DROP TABLE users */",
+		"/*!50000 DELETE FROM users */",
+	}
+	for _, sql := range denied {
+		if err := g.Validate(sql); err == nil {
+			t.Errorf("expected DENY for executable comment %q", sql)
+		}
+	}
+}
+
 func TestStripComments(t *testing.T) {
 	cases := []struct {
 		input, want string

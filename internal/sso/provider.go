@@ -33,6 +33,16 @@ type ProviderConfig struct {
 	RedirectURI      string
 	BaseURL          string
 	AuthorizeBaseURL string
+	// UserInfoPath overrides the provider's user-info endpoint path. Empty
+	// means the provider default (DingTalk: /v1.0/contact/users/me).
+	UserInfoPath string
+
+	// PKCE (RFC 7636) and expected ID-token claims for OIDC. These are
+	// per-authorization values and must never be persisted.
+	CodeChallenge    string
+	CodeVerifier     string
+	ExpectedNonce    string
+	ExpectedAudience string
 }
 
 // Provider abstracts a single-sign-on identity provider.

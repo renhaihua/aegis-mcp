@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"aegis-mcp/internal/gateway"
 	"aegis-mcp/internal/model"
@@ -60,8 +61,10 @@ type SSOProviderSetting struct {
 	RedirectURI      string `json:"redirect_uri"`
 	BaseURL          string `json:"base_url"`
 	AuthorizeBaseURL string `json:"authorize_base_url"`
-	DefaultRole      string `json:"default_role"`
-	DisplayName      string `json:"display_name"`
+	// UserInfoPath overrides the provider's user-info endpoint (DingTalk only).
+	UserInfoPath string `json:"user_info_path"`
+	DefaultRole  string `json:"default_role"`
+	DisplayName  string `json:"display_name"`
 }
 
 // SSOSettings groups the three supported SSO providers.
@@ -73,9 +76,14 @@ type SSOSettings struct {
 
 // RuntimeSettings is the typed representation of system_configs.
 type RuntimeSettings struct {
-	ApprovalTTLHours  int                   `json:"approval_ttl_hours"`
-	ArtifactRetention int                   `json:"artifact_retention"`
-	AuditRetentionDay int                   `json:"audit_retention_days"`
+	ApprovalTTLHours  int    `json:"approval_ttl_hours"`
+	ArtifactRetention int    `json:"artifact_retention"`
+	AuditRetentionDay int    `json:"audit_retention_days"`
+	Timezone          string `json:"timezone"`
+	// BuiltinOpsEnabled is the master switch for the built-in ops provider.
+	// When off, its tools are unregistered from the MCP gateway so an AI agent
+	// cannot call them at all (defence in depth beyond policy denial).
+	BuiltinOpsEnabled bool                  `json:"builtin_ops_enabled"`
 	SanitizerRules    []SanitizerRule       `json:"sanitizer_rules"`
 	IM                IMSettings            `json:"im"`
 	SSO               SSOSettings           `json:"sso"`
@@ -89,6 +97,8 @@ func DefaultRuntimeSettings() RuntimeSettings {
 		ApprovalTTLHours:  24,
 		ArtifactRetention: 5,
 		AuditRetentionDay: 90,
+		Timezone:          "Local",
+		BuiltinOpsEnabled: true,
 		SanitizerRules: []SanitizerRule{
 			{Name: "bearer_jwt", Pattern: `(?i)bearer\s+[A-Za-z0-9\-._~+/]+=*`, Replacement: "Bearer <REDACTED>", Enabled: true},
 			{Name: "jwt_raw", Pattern: `eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`, Replacement: "<REDACTED_JWT>", Enabled: true},
@@ -150,6 +160,8 @@ func (s *SettingsService) EnsureDefaults() error {
 		{"approval", "ttl_hours", strconv.Itoa(defaults.ApprovalTTLHours)},
 		{"artifacts", "retention", strconv.Itoa(defaults.ArtifactRetention)},
 		{"audit", "retention_days", strconv.Itoa(defaults.AuditRetentionDay)},
+		{"system", "timezone", defaults.Timezone},
+		{"system", "builtin_ops_enabled", strconv.FormatBool(defaults.BuiltinOpsEnabled)},
 		{"sanitizer", "rules_json", mustJSON(defaults.SanitizerRules)},
 		{"im", "channels_json", mustJSON(defaults.IM)},
 		{"sso", "providers_json", mustJSON(defaults.SSO)},
@@ -193,6 +205,14 @@ func (s *SettingsService) Load() (*RuntimeSettings, error) {
 			if v, err := strconv.Atoi(r.Value); err == nil && v >= 1 && v <= 3650 {
 				cfg.AuditRetentionDay = v
 			}
+		case "system.timezone":
+			if v := strings.TrimSpace(r.Value); v != "" {
+				cfg.Timezone = v
+			}
+		case "system.builtin_ops_enabled":
+			if v, err := strconv.ParseBool(strings.TrimSpace(r.Value)); err == nil {
+				cfg.BuiltinOpsEnabled = v
+			}
 		case "sanitizer.rules_json":
 			var rules []SanitizerRule
 			if err := json.Unmarshal([]byte(r.Value), &rules); err == nil {
@@ -233,6 +253,13 @@ func (s *SettingsService) Save(in RuntimeSettings) (*RuntimeSettings, error) {
 	}
 	if in.AuditRetentionDay < 1 || in.AuditRetentionDay > 3650 {
 		return nil, fmt.Errorf("audit_retention_days must be between 1 and 3650")
+	}
+	in.Timezone = strings.TrimSpace(in.Timezone)
+	if in.Timezone == "" {
+		in.Timezone = "Local"
+	}
+	if _, err := LoadLocation(in.Timezone); err != nil {
+		return nil, err
 	}
 	if in.AgentUpload.MaxSizeMB <= 0 {
 		in.AgentUpload.MaxSizeMB = 200
@@ -278,6 +305,8 @@ func (s *SettingsService) Save(in RuntimeSettings) (*RuntimeSettings, error) {
 		{Category: "approval", Key: "ttl_hours", Value: strconv.Itoa(in.ApprovalTTLHours)},
 		{Category: "artifacts", Key: "retention", Value: strconv.Itoa(in.ArtifactRetention)},
 		{Category: "audit", Key: "retention_days", Value: strconv.Itoa(in.AuditRetentionDay)},
+		{Category: "system", Key: "timezone", Value: in.Timezone},
+		{Category: "system", Key: "builtin_ops_enabled", Value: strconv.FormatBool(in.BuiltinOpsEnabled)},
 		{Category: "sanitizer", Key: "rules_json", Value: mustJSON(in.SanitizerRules)},
 		{Category: "im", Key: "channels_json", Value: mustJSON(in.IM)},
 		{Category: "sso", Key: "providers_json", Value: mustJSON(in.SSO)},
@@ -295,6 +324,29 @@ func (s *SettingsService) Save(in RuntimeSettings) (*RuntimeSettings, error) {
 	return s.Load()
 }
 
+// SecretPresence reports which encrypted secret fields are already stored, so
+// the UI can show "已配置" and submit an empty value to keep the existing one.
+type SecretPresence struct {
+	IMDingTalk  bool `json:"im_dingtalk_app_secret"`
+	IMFeishu    bool `json:"im_feishu_app_secret"`
+	IMWeCom     bool `json:"im_wecom_app_secret"`
+	SSOOIDC     bool `json:"sso_oidc_client_secret"`
+	SSOFeishu   bool `json:"sso_feishu_client_secret"`
+	SSODingTalk bool `json:"sso_dingtalk_client_secret"`
+}
+
+// HasSecret derives secret presence from the unredacted settings.
+func (r RuntimeSettings) HasSecret() SecretPresence {
+	return SecretPresence{
+		IMDingTalk:  strings.TrimSpace(r.IM.DingTalk.AppSecret) != "",
+		IMFeishu:    strings.TrimSpace(r.IM.Feishu.AppSecret) != "",
+		IMWeCom:     strings.TrimSpace(r.IM.WeCom.AppSecret) != "",
+		SSOOIDC:     strings.TrimSpace(r.SSO.OIDC.ClientSecret) != "",
+		SSOFeishu:   strings.TrimSpace(r.SSO.Feishu.ClientSecret) != "",
+		SSODingTalk: strings.TrimSpace(r.SSO.DingTalk.ClientSecret) != "",
+	}
+}
+
 // Redacted returns a copy of RuntimeSettings with secret fields cleared for API responses.
 func (r RuntimeSettings) Redacted() RuntimeSettings {
 	out := r
@@ -305,6 +357,20 @@ func (r RuntimeSettings) Redacted() RuntimeSettings {
 	out.SSO.Feishu.ClientSecret = ""
 	out.SSO.DingTalk.ClientSecret = ""
 	return out
+}
+
+// LoadLocation resolves a configured timezone name ("Local", "UTC", or an IANA
+// zone such as "Asia/Shanghai") and returns a friendly validation error.
+func LoadLocation(name string) (*time.Location, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		name = "Local"
+	}
+	loc, err := time.LoadLocation(name)
+	if err != nil {
+		return nil, fmt.Errorf("invalid timezone %q: %w", name, err)
+	}
+	return loc, nil
 }
 
 func validateSSODefaultRole(providers ...SSOProviderSetting) error {

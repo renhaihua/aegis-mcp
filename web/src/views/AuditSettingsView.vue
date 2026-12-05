@@ -11,12 +11,22 @@
       <!-- Tab 1: 审计日志 -->
       <n-tab-pane name="audit" tab="全链路审计日志">
         <div class="space-y-4 pt-2">
-          <div class="flex flex-wrap items-center gap-2">
-            <n-input v-model:value="auditFilter.trace_id" size="small" placeholder="按 Trace ID 精确检索" style="width: 210px" clearable />
-            <n-input v-model:value="auditFilter.actor" size="small" placeholder="按发起方检索" style="width: 150px" clearable />
-            <n-select v-model:value="auditFilter.kind" size="small" :options="kindOptions" style="width: 140px" />
-            <n-select v-model:value="auditFilter.decision" size="small" :options="decisionOptions" style="width: 160px" />
-            <n-button size="small" type="primary" secondary @click="fetchAuditLogs">查询</n-button>
+          <div class="space-y-2">
+            <div class="flex flex-wrap items-center gap-2">
+              <n-input v-model:value="auditFilter.trace_id" size="small" placeholder="按 Trace ID 精确检索" style="width: 200px" clearable />
+              <n-input v-model:value="auditFilter.actor" size="small" placeholder="按发起方检索" style="width: 140px" clearable />
+              <n-input v-model:value="auditFilter.action" size="small" placeholder="动作关键字" style="width: 140px" clearable />
+              <n-input v-model:value="auditFilter.client_ip" size="small" placeholder="客户端 IP" style="width: 130px" clearable />
+              <n-select v-model:value="auditFilter.kind" size="small" :options="kindOptions" style="width: 130px" />
+              <n-select v-model:value="auditFilter.decision" size="small" :options="decisionOptions" style="width: 155px" />
+              <n-select v-model:value="auditFilter.status" size="small" :options="statusOptions" style="width: 120px" />
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <n-date-picker v-model:value="auditFrom" type="datetime" size="small" clearable placeholder="开始时间" style="width: 190px" />
+              <n-date-picker v-model:value="auditTo" type="datetime" size="small" clearable placeholder="结束时间" style="width: 190px" />
+              <n-button size="small" type="primary" secondary @click="applyAuditFilters">查询</n-button>
+              <n-button size="small" secondary :loading="exportingAudit" @click="exportAuditCSV">导出 CSV</n-button>
+            </div>
           </div>
 
           <div class="rounded-xl bg-slate-900/70 border border-slate-800 overflow-hidden">
@@ -58,6 +68,16 @@
               </table>
             </div>
           </div>
+          <div v-if="auditTotal > auditPageSize" class="flex items-center justify-between text-xs text-slate-400">
+            <span>共 {{ auditTotal }} 条 · 第 {{ auditPage }} / {{ Math.max(1, Math.ceil(auditTotal / auditPageSize)) }} 页</span>
+            <n-pagination
+              v-model:page="auditPage"
+              :page-size="auditPageSize"
+              :item-count="auditTotal"
+              size="small"
+              @update:page="fetchAuditLogs"
+            />
+          </div>
         </div>
       </n-tab-pane>
 
@@ -78,6 +98,19 @@
               <div>
                 <label class="block text-xs text-slate-400 mb-1">审计日志保留天数</label>
                 <n-input-number v-model:value="settingsForm.audit_retention_days" :min="1" :max="3650" class="w-full" />
+              </div>
+            </div>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label class="block text-xs text-slate-400 mb-1">平台时区（IANA，如 Asia/Shanghai）</label>
+                <n-input v-model:value="settingsForm.timezone" placeholder="Local" />
+              </div>
+              <div class="flex items-center justify-between p-3 rounded-lg bg-slate-950 border border-slate-800">
+                <div>
+                  <div class="text-xs text-slate-200">内置运维工具集 (builtin_ops)</div>
+                  <div class="text-[11px] text-slate-500 mt-0.5">关闭后 MCP 端点不再暴露 14 个内置运维工具</div>
+                </div>
+                <n-switch v-model:value="settingsForm.builtin_ops_enabled" />
               </div>
             </div>
           </div>
@@ -134,6 +167,9 @@
                     </n-button>
                     <n-switch size="small" v-model:value="settingsForm.im[ch.key].enabled" />
                   </div>
+                </div>
+                <div v-if="hasSecret[`im_${ch.key}_app_secret`]" class="text-[11px] text-emerald-400">
+                  已配置 AppSecret（出于安全不回显，留空即保持不变）
                 </div>
                 <n-input
                   v-model:value="settingsForm.im[ch.key].webhook_url"
@@ -263,6 +299,9 @@
                   v-model:value="settingsForm.sso[p.key].client_secret"
                   placeholder="••••••"
                 />
+                <div v-if="hasSecret[`sso_${p.key}_client_secret`]" class="text-[11px] text-emerald-400 mt-1">
+                  已配置 Client Secret（不回显，留空即保持不变）
+                </div>
               </div>
               <div v-if="p.key === 'oidc'">
                 <label class="block text-slate-400 mb-1">Issuer / Endpoint</label>
@@ -360,6 +399,10 @@
             <div><span class="text-slate-400">发起方：</span>{{ selectedLog.actor_name || '-' }}</div>
             <div><span class="text-slate-400">客户端 IP：</span>{{ selectedLog.client_ip || '-' }}</div>
           </div>
+          <div v-if="selectedLog.error_message">
+            <div class="text-rose-300 font-medium mb-1">Error Message</div>
+            <pre class="p-3 rounded-lg bg-slate-950 border border-rose-900/60 font-mono text-[11px] text-rose-200 overflow-x-auto whitespace-pre-wrap break-all">{{ selectedLog.error_message }}</pre>
+          </div>
           <div>
             <div class="text-slate-300 font-medium mb-1">Request JSON</div>
             <pre class="p-3 rounded-lg bg-slate-950 border border-slate-800 font-mono text-[11px] text-slate-300 overflow-x-auto whitespace-pre-wrap break-all">{{ prettyJSON(selectedLog.request_json) }}</pre>
@@ -412,8 +455,15 @@ const activeTab = ref('audit')
 // Audit state
 const auditLogs = ref<any[]>([])
 const loadingAudit = ref(false)
+const exportingAudit = ref(false)
 const selectedLog = ref<any | null>(null)
-const auditFilter = ref({ trace_id: '', actor: '', kind: '', decision: '' })
+const auditFilter = ref({ trace_id: '', actor: '', action: '', client_ip: '', kind: '', decision: '', status: '' })
+const auditFrom = ref<number | null>(null)
+const auditTo = ref<number | null>(null)
+const auditPage = ref(1)
+const auditPageSize = 50
+const auditTotal = ref(0)
+const hasSecret = ref<Record<string, boolean>>({})
 
 const kindOptions = [
   { label: '全部类型', value: '' },
@@ -421,6 +471,12 @@ const kindOptions = [
   { label: 'upstream_mcp', value: 'upstream_mcp' },
   { label: 'rest', value: 'rest' },
   { label: 'agent_call', value: 'agent_call' },
+]
+
+const statusOptions = [
+  { label: '全部状态', value: '' },
+  { label: 'success', value: 'success' },
+  { label: 'error', value: 'error' },
 ]
 
 const decisionOptions = [
@@ -501,16 +557,34 @@ function parsePerms(raw?: string): string[] {
   }
 }
 
+function buildAuditParams(): URLSearchParams {
+  const params = new URLSearchParams()
+  if (auditFilter.value.trace_id) params.set('trace_id', auditFilter.value.trace_id.trim())
+  if (auditFilter.value.actor) params.set('actor', auditFilter.value.actor.trim())
+  if (auditFilter.value.action) params.set('action', auditFilter.value.action.trim())
+  if (auditFilter.value.client_ip) params.set('client_ip', auditFilter.value.client_ip.trim())
+  if (auditFilter.value.kind) params.set('kind', auditFilter.value.kind)
+  if (auditFilter.value.decision) params.set('decision', auditFilter.value.decision)
+  if (auditFilter.value.status) params.set('status', auditFilter.value.status)
+  if (auditFrom.value) params.set('from', new Date(auditFrom.value).toISOString())
+  if (auditTo.value) params.set('to', new Date(auditTo.value).toISOString())
+  return params
+}
+
+function applyAuditFilters() {
+  auditPage.value = 1
+  fetchAuditLogs()
+}
+
 async function fetchAuditLogs() {
   loadingAudit.value = true
   try {
-    const params = new URLSearchParams()
-    if (auditFilter.value.trace_id) params.set('trace_id', auditFilter.value.trace_id.trim())
-    if (auditFilter.value.actor) params.set('actor', auditFilter.value.actor.trim())
-    if (auditFilter.value.kind) params.set('kind', auditFilter.value.kind)
-    if (auditFilter.value.decision) params.set('decision', auditFilter.value.decision)
-    const resp = await apiFetch<{ items: any[] }>(`/api/audit/logs?${params.toString()}`)
+    const params = buildAuditParams()
+    params.set('page', String(auditPage.value))
+    params.set('page_size', String(auditPageSize))
+    const resp = await apiFetch<{ items: any[]; total: number }>(`/api/audit/logs?${params.toString()}`)
     auditLogs.value = resp.items || []
+    auditTotal.value = resp.total || 0
   } catch (err: any) {
     message.error(err?.message || '加载审计日志失败')
   } finally {
@@ -518,10 +592,38 @@ async function fetchAuditLogs() {
   }
 }
 
+async function exportAuditCSV() {
+  exportingAudit.value = true
+  try {
+    const params = buildAuditParams()
+    const res = await fetch(`/api/audit/export.csv?${params.toString()}`, {
+      headers: { Authorization: `Bearer ${getToken()}` },
+    })
+    if (!res.ok) {
+      message.error(`导出失败 (HTTP ${res.status})`)
+      return
+    }
+    const blob = await res.blob()
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = 'aegis-audit.csv'
+    a.click()
+    URL.revokeObjectURL(url)
+  } catch (err: any) {
+    message.error(err?.message || '导出失败')
+  } finally {
+    exportingAudit.value = false
+  }
+}
+
 async function fetchSettings() {
   try {
-    const resp = await apiFetch<{ data: any }>('/api/settings')
+    const resp = await apiFetch<{ data: any; has_secret?: Record<string, boolean> }>('/api/settings')
     settingsForm.value = resp.data
+    hasSecret.value = resp.has_secret || {}
+    if (settingsForm.value.timezone === undefined) settingsForm.value.timezone = 'Local'
+    if (settingsForm.value.builtin_ops_enabled === undefined) settingsForm.value.builtin_ops_enabled = true
     if (!settingsForm.value.sso) {
       settingsForm.value.sso = {}
     }

@@ -24,6 +24,7 @@ import (
 	"aegis-mcp/internal/config"
 	"aegis-mcp/internal/database"
 	"aegis-mcp/internal/gateway"
+	"aegis-mcp/internal/gateway/gatewaytest"
 	"aegis-mcp/internal/limiter"
 	"aegis-mcp/internal/model"
 	"aegis-mcp/internal/server"
@@ -42,7 +43,7 @@ func TestPhase0ServerAgentE2EIntegration(t *testing.T) {
 	// 1. Start live aegis-agent HTTP server in temp dir
 	agentDir := t.TempDir()
 	ag, err := agent.New(&config.AgentConfig{
-		Agent: config.AgentSection{Port: 9100, Token: "phase0-agent-secret"},
+		Agent: config.AgentSection{Port: 9100, Token: "phase0-agent-secret-0123456789abcdef"},
 		Security: config.SecuritySection{
 			AllowedPaths:    []string{agentDir},
 			AllowedCommands: []string{"echo"},
@@ -83,7 +84,7 @@ func TestPhase0ServerAgentE2EIntegration(t *testing.T) {
 	userSvc := service.NewUserService(db, auth.DefaultJWTConfig(bootRes.JWTSecret))
 	nodeSvc := service.NewNodeService(db, ac)
 	gw := gateway.New(limiter.NewMemoryLimiter(), auditWriter)
-	gw.RegisterProvider(gateway.NewBuiltinOpsProvider())
+	gw.RegisterProvider(gatewaytest.NewBuiltinOpsStub())
 
 	router := api.NewRouter(api.RouterDeps{
 		DB:          db,
@@ -160,7 +161,7 @@ func TestPhase0ServerAgentE2EIntegration(t *testing.T) {
 		"name":        "local-agent-01",
 		"host":        u.Hostname(),
 		"port":        agentPort,
-		"token":       "phase0-agent-secret",
+		"token":       "phase0-agent-secret-0123456789abcdef",
 		"environment": "dev",
 		"group_name":  "local",
 	})
@@ -275,7 +276,7 @@ func TestPhase1MCPAuthAndTokenGovernanceE2E(t *testing.T) {
 	nodeSvc := service.NewNodeService(db, agent_client.NewClient())
 	tokenSvc := service.NewTokenService(db, lim)
 	gw := gateway.New(lim, auditWriter)
-	gw.RegisterProvider(gateway.NewBuiltinOpsProvider())
+	gw.RegisterProvider(gatewaytest.NewBuiltinOpsStub())
 
 	router := api.NewRouter(api.RouterDeps{
 		DB:          db,
@@ -440,8 +441,8 @@ func TestPhase1MCPAuthAndTokenGovernanceE2E(t *testing.T) {
 		t.Fatalf("expected ok for search_logs on dev, got %+v", cr)
 	}
 
-	// 5. ?token= query param auth + Scope denial (execute_command not in scopes)
-	resp, rpcOut = callMCP("", agentToken, "192.168.10.10", map[string]any{
+	// 5. ?token= query param must be rejected.
+	resp, _ = callMCP("", agentToken, "192.168.10.10", map[string]any{
 		"jsonrpc": "2.0",
 		"id":      2,
 		"method":  "tools/call",
@@ -450,8 +451,22 @@ func TestPhase1MCPAuthAndTokenGovernanceE2E(t *testing.T) {
 			"arguments": map[string]any{"environment": "dev"},
 		},
 	})
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on ?token= MCP call, got %d", resp.StatusCode)
+	}
+
+	// 5b. Scope denial with Bearer auth (execute_command not in scopes).
+	resp, rpcOut = callMCP("Bearer "+agentToken, "", "192.168.10.10", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      20,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "execute_command",
+			"arguments": map[string]any{"environment": "dev"},
+		},
+	})
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 on ?token= MCP call, got %d", resp.StatusCode)
+		t.Fatalf("expected 200 on Bearer MCP call, got %d", resp.StatusCode)
 	}
 	if cr := extractToolCallResult(rpcOut); cr.Code != "denied" {
 		t.Fatalf("expected denied for out-of-scope tool, got %+v", cr)
@@ -595,7 +610,7 @@ func TestPhase1PolicyEngineE2E(t *testing.T) {
 
 	gw := gateway.New(lim, auditWriter)
 	gw.SetPolicyEvaluator(policySvc)
-	gw.RegisterProvider(gateway.NewBuiltinOpsProvider())
+	gw.RegisterProvider(gatewaytest.NewBuiltinOpsStub())
 
 	router := api.NewRouter(api.RouterDeps{
 		DB:          db,
@@ -671,7 +686,7 @@ func TestPhase1PolicyEngineE2E(t *testing.T) {
 	// 3. Create AgentToken with full scopes
 	tokRec := doREST(http.MethodPost, "/api/tokens", adminJWT, map[string]any{
 		"name":   "policy-e2e-agent",
-		"scopes": []string{"builtin_ops:*"},
+		"scopes": []string{"builtin_ops:*", "aegis_core:*"},
 	})
 	var tokResp struct {
 		Data service.TokenCreateResult `json:"data"`
@@ -847,7 +862,7 @@ func TestPhase1ApprovalReplayAndAuditE2E(t *testing.T) {
 	approvalSvc := service.NewApprovalService(db, gw, settingsSvc)
 	auditSvc := service.NewAuditService(db, settingsSvc)
 	gw.SetApprovalHook(approvalSvc)
-	gw.RegisterProvider(gateway.NewBuiltinOpsProvider())
+	gw.RegisterProvider(gatewaytest.NewBuiltinOpsStub())
 
 	router := api.NewRouter(api.RouterDeps{
 		DB:          db,
@@ -903,7 +918,7 @@ func TestPhase1ApprovalReplayAndAuditE2E(t *testing.T) {
 	// Create AgentToken
 	tokRec := doREST(http.MethodPost, "/api/tokens", adminJWT, map[string]any{
 		"name":   "approval-e2e-agent",
-		"scopes": []string{"builtin_ops:*"},
+		"scopes": []string{"builtin_ops:*", "aegis_core:*"},
 	})
 	var tokResp struct {
 		Data service.TokenCreateResult `json:"data"`
@@ -1035,10 +1050,10 @@ func TestPhase1GoldenLoopAndRollbackE2E(t *testing.T) {
 	// 1. Live aegis-agent in temp dir
 	agentDir := t.TempDir()
 	ag, err := agent.New(&config.AgentConfig{
-		Agent: config.AgentSection{Port: 9100, Token: "golden-agent-token"},
+		Agent: config.AgentSection{Port: 9100, Token: "golden-agent-token-0123456789abcdef"},
 		Security: config.SecuritySection{
 			AllowedPaths:    []string{agentDir},
-			AllowedCommands: []string{"echo", "cat"},
+			AllowedCommands: []string{"echo", "cat", "sh"},
 			BlockedCommands: []string{"rm -rf /"},
 		},
 		Upload: config.UploadSection{MaxSizeMB: 50, ChunkMaxMB: 10},
@@ -1064,6 +1079,7 @@ func TestPhase1GoldenLoopAndRollbackE2E(t *testing.T) {
 	repoSvc := service.NewRepositoryService(db)
 	artSvc := service.NewArtifactService(db, t.TempDir())
 	pipeSvc := service.NewPipelineService(db, nodeSvc, repoSvc, artSvc, ac)
+	pipeSvc.SetAllowLocalBuild(true)
 	tokenSvc := service.NewTokenService(db, lim)
 	policySvc := service.NewPolicyService(db)
 
@@ -1101,16 +1117,18 @@ func TestPhase1GoldenLoopAndRollbackE2E(t *testing.T) {
 	})
 
 	// Seed node, repo, pipeline
-	node := &model.Node{Name: "test-node-01", Host: u.Hostname(), Port: agentPort, Token: "golden-agent-token", Environment: "test"}
+	node := &model.Node{Name: "test-node-01", Host: u.Hostname(), Port: agentPort, Token: "golden-agent-token-0123456789abcdef", Environment: "test"}
 	_ = nodeSvc.Create(node)
 
 	repoDir := t.TempDir()
+	buildScript := filepath.Join(repoDir, "build.sh")
+	_ = os.WriteFile(buildScript, []byte("#!/bin/sh\nmkdir -p dist\necho 'orders-v1' > dist/orders.bin\n"), 0o700)
 	repo := &model.Repository{
 		Name:            "orders-svc",
 		LocalPath:       repoDir,
 		DefaultBranch:   "main",
 		BuildType:       "shell",
-		BuildCommand:    "mkdir -p dist && echo 'orders-v1' > dist/orders.bin",
+		BuildCommand:    "./build.sh",
 		ArtifactPattern: "dist/orders.bin",
 	}
 	_ = repoSvc.Create(repo)
@@ -1132,15 +1150,19 @@ func TestPhase1GoldenLoopAndRollbackE2E(t *testing.T) {
 		Environment:       "test",
 		TargetNodeIDsJSON: string(targetIDs),
 		DeployPath:        deployPath,
-		DeployCommand:     "echo restarted",
+		DeployCommand:     "sh " + filepath.Join(agentDir, "restart.sh"),
 		LogPath:           logPath,
 		HealthCheckJSON:   string(hcJSON),
 		ArtifactRetention: 5,
 	}
 	_ = pipeSvc.Create(pl)
 
-	// 3. Inject startup crash in orders.log -> AI calls pipeline_run via Gateway -> receives deploy_failed + failure_logs!
-	_ = os.WriteFile(logPath, []byte("INFO boot\nFATAL panic: runtime error: invalid memory address at orders.go:42\n"), 0o600)
+	// 3. Inject startup crash: the restart command appends a fatal error to
+	// orders.log -> AI calls pipeline_run via Gateway -> receives deploy_failed +
+	// failure_logs. The log is written by the restart command (not pre-seeded)
+	// because the health gate only scans bytes appended after the restart.
+	restartScript := filepath.Join(agentDir, "restart.sh")
+	_ = os.WriteFile(restartScript, []byte("#!/bin/sh\nprintf 'INFO boot\\nFATAL panic: runtime error: invalid memory address at orders.go:42\\n' >> '"+logPath+"'\n"), 0o700)
 	res := gw.Invoke(t.Context(), gateway.CallRequest{
 		ActorType:   "agent",
 		ActorName:   "cursor-ai",
@@ -1155,8 +1177,9 @@ func TestPhase1GoldenLoopAndRollbackE2E(t *testing.T) {
 		t.Fatalf("expected deploy_failed with orders.go:42 stack trace, got %+v", res)
 	}
 
-	// 4. AI fixes bug -> orders.log now has ORDERS_UP -> second pipeline_run succeeds and archives artifact!
-	_ = os.WriteFile(logPath, []byte("INFO boot\nINFO ORDERS_UP listening :8080\n"), 0o600)
+	// 4. AI fixes bug -> restart now appends ORDERS_UP -> second pipeline_run
+	// succeeds and archives the artifact.
+	_ = os.WriteFile(restartScript, []byte("#!/bin/sh\nprintf 'INFO boot\\nINFO ORDERS_UP listening :8080\\n' >> '"+logPath+"'\n"), 0o700)
 	res = gw.Invoke(t.Context(), gateway.CallRequest{
 		ActorType:   "agent",
 		ActorName:   "cursor-ai",
@@ -1287,12 +1310,16 @@ func TestPhase2UpstreamProxyIMAndPhase3SanitizerMetricsE2E(t *testing.T) {
 	loginRec := doREST(http.MethodPost, "/api/auth/login", "", map[string]string{
 		"username": "admin", "password": bootRes.InitialAdminPassword,
 	})
-	var lr struct{ AccessToken string `json:"access_token"` }
+	var lr struct {
+		AccessToken string `json:"access_token"`
+	}
 	_ = json.Unmarshal(loginRec.Body.Bytes(), &lr)
 	pwdRec := doREST(http.MethodPost, "/api/auth/change-password", lr.AccessToken, map[string]string{
 		"old_password": bootRes.InitialAdminPassword, "new_password": "AegisAdmin#2026",
 	})
-	var pr struct{ AccessToken string `json:"access_token"` }
+	var pr struct {
+		AccessToken string `json:"access_token"`
+	}
 	_ = json.Unmarshal(pwdRec.Body.Bytes(), &pr)
 	adminJWT := pr.AccessToken
 
@@ -1307,7 +1334,9 @@ func TestPhase2UpstreamProxyIMAndPhase3SanitizerMetricsE2E(t *testing.T) {
 	if regRec.Code != http.StatusCreated {
 		t.Fatalf("register upstream failed: %d %s", regRec.Code, regRec.Body.String())
 	}
-	var regResp struct{ Data service.UpstreamServerView `json:"data"` }
+	var regResp struct {
+		Data service.UpstreamServerView `json:"data"`
+	}
 	_ = json.Unmarshal(regRec.Body.Bytes(), &regResp)
 	srvID := regResp.Data.ID
 
@@ -1357,7 +1386,7 @@ func TestPhase2UpstreamProxyIMAndPhase3SanitizerMetricsE2E(t *testing.T) {
 		"operator":    "admin",
 		"note":        "Approved via Feishu mobile card",
 	})
-	ts := "1732600123"
+	ts := strconv.FormatInt(time.Now().Unix(), 10)
 	mac := hmac.New(sha256.New, []byte("feishu-e2e-secret"))
 	mac.Write([]byte(ts))
 	mac.Write([]byte("\n"))
@@ -1367,6 +1396,7 @@ func TestPhase2UpstreamProxyIMAndPhase3SanitizerMetricsE2E(t *testing.T) {
 	cbReq := httptest.NewRequest(http.MethodPost, "/api/im/callback/feishu", bytes.NewReader(cbBody))
 	cbReq.Header.Set("Content-Type", "application/json")
 	cbReq.Header.Set("X-Aegis-Timestamp", ts)
+	cbReq.Header.Set("X-Aegis-Nonce", "feishu-e2e-nonce-1")
 	cbReq.Header.Set("X-Aegis-Signature", sig)
 	cbRec := httptest.NewRecorder()
 	router.ServeHTTP(cbRec, cbReq)
@@ -1454,13 +1484,17 @@ func TestDynamicSanitizerHotReloadAndIMNotificationE2E(t *testing.T) {
 		"username": "admin",
 		"password": bootRes.InitialAdminPassword,
 	})
-	var loginResp struct{ AccessToken string `json:"access_token"` }
+	var loginResp struct {
+		AccessToken string `json:"access_token"`
+	}
 	_ = json.Unmarshal(loginRec.Body.Bytes(), &loginResp)
 	pwdRec := doREST(http.MethodPost, "/api/auth/change-password", loginResp.AccessToken, map[string]string{
 		"old_password": bootRes.InitialAdminPassword,
 		"new_password": "AegisAdmin#2026",
 	})
-	var pwdResp struct{ AccessToken string `json:"access_token"` }
+	var pwdResp struct {
+		AccessToken string `json:"access_token"`
+	}
 	_ = json.Unmarshal(pwdRec.Body.Bytes(), &pwdResp)
 	adminJWT := pwdResp.AccessToken
 

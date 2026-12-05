@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"aegis-mcp/internal/limiter"
@@ -92,13 +93,20 @@ type TokenService struct {
 	db      *gorm.DB
 	limiter limiter.Limiter
 	nowFunc func() time.Time
+
+	// lastUsedMu guards the in-memory debounce map used to avoid a write
+	// transaction on every MCP call: SQLite runs with MaxOpenConns(1), so a
+	// per-call UPDATE serialises all concurrent tool invocations.
+	lastUsedMu sync.Mutex
+	lastUsed   map[uint]time.Time
 }
 
 func NewTokenService(db *gorm.DB, lim limiter.Limiter) *TokenService {
 	return &TokenService{
-		db:      db,
-		limiter: lim,
-		nowFunc: time.Now,
+		db:       db,
+		limiter:  lim,
+		nowFunc:  time.Now,
+		lastUsed: make(map[uint]time.Time),
 	}
 }
 
@@ -255,6 +263,34 @@ func (s *TokenService) SetEnabled(id uint, enabled bool) (*TokenView, error) {
 	return &v, nil
 }
 
+// Rotate issues a new secret for a token and keeps the previous secret valid
+// for a grace window so running agents can be updated without downtime.
+func (s *TokenService) Rotate(id uint, grace time.Duration) (*TokenCreateResult, error) {
+	var row model.AgentToken
+	if err := s.db.First(&row, id).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrTokenNotFound
+		}
+		return nil, err
+	}
+	if grace <= 0 {
+		grace = 24 * time.Hour
+	}
+	plaintext, prefix, hash, err := generateAgentToken()
+	if err != nil {
+		return nil, err
+	}
+	expiry := s.nowFunc().Add(grace)
+	row.PreviousTokenHash = row.TokenHash
+	row.PreviousExpiresAt = &expiry
+	row.TokenHash = hash
+	row.TokenPrefix = prefix
+	if err := s.db.Save(&row).Error; err != nil {
+		return nil, err
+	}
+	return &TokenCreateResult{Token: s.toView(row), PlaintextToken: plaintext}, nil
+}
+
 func (s *TokenService) Delete(id uint) error {
 	res := s.db.Delete(&model.AgentToken{}, id)
 	if res.Error != nil {
@@ -276,7 +312,14 @@ func (s *TokenService) VerifyToken(rawToken string) (*model.AgentToken, error) {
 	hash := HashAgentToken(rawToken)
 
 	var tok model.AgentToken
-	if err := s.db.Where("token_hash = ?", hash).First(&tok).Error; err != nil {
+	err := s.db.Where("token_hash = ?", hash).First(&tok).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		// Grace window: a rotated-away secret is still accepted until its
+		// previous-expiry deadline.
+		now := s.nowFunc()
+		err = s.db.Where("previous_token_hash = ? AND previous_expires_at IS NOT NULL AND previous_expires_at > ?", hash, now).First(&tok).Error
+	}
+	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrTokenInvalid
 		}
@@ -290,10 +333,26 @@ func (s *TokenService) VerifyToken(rawToken string) (*model.AgentToken, error) {
 		return nil, ErrTokenExpired
 	}
 
-	// Best-effort update of last_used_at.
-	_ = s.db.Model(&model.AgentToken{}).Where("id = ?", tok.ID).Update("last_used_at", now).Error
+	// Best-effort debounced update of last_used_at: at most one write per
+	// token per minute, which keeps SQLite's single writer free for real work.
+	s.touchLastUsed(tok.ID, now)
 	tok.LastUsedAt = &now
 	return &tok, nil
+}
+
+// lastUsedDebounce is how often a token's last_used_at is flushed to the DB.
+const lastUsedDebounce = time.Minute
+
+func (s *TokenService) touchLastUsed(id uint, now time.Time) {
+	s.lastUsedMu.Lock()
+	last, seen := s.lastUsed[id]
+	if seen && now.Sub(last) < lastUsedDebounce {
+		s.lastUsedMu.Unlock()
+		return
+	}
+	s.lastUsed[id] = now
+	s.lastUsedMu.Unlock()
+	_ = s.db.Model(&model.AgentToken{}).Where("id = ?", id).Update("last_used_at", now).Error
 }
 
 // GetUsage returns live limiter counters and audit-based usage statistics for a token.

@@ -12,6 +12,7 @@ import (
 	"aegis-mcp/internal/auth"
 	"aegis-mcp/internal/config"
 	"aegis-mcp/internal/model"
+	"aegis-mcp/internal/security"
 
 	"gorm.io/gorm"
 )
@@ -49,7 +50,7 @@ var defaultRoles = []roleSeed{
 			"approval:read", "approval:review",
 			"gateway:read", "gateway:write",
 			"node:read", "node:write",
-			"ops:read", "ops:write",
+			"ops:read", "ops:write", "ops:write:nonprod", "ops:write:prod",
 			"policy:read", "policy:write",
 			"token:read", "token:write",
 			"audit:read",
@@ -64,7 +65,7 @@ var defaultRoles = []roleSeed{
 			"approval:read",
 			"gateway:read",
 			"node:read",
-			"ops:read", "ops:write",
+			"ops:read", "ops:write:nonprod",
 			"policy:read",
 			"token:read",
 			"audit:read",
@@ -127,7 +128,11 @@ func Bootstrap(db *gorm.DB, cfg *config.ServerConfig) (*BootstrapResult, error) 
 				initPwd = strings.TrimSpace(cfg.Server.AdminToken)
 			}
 			if initPwd == "" {
-				initPwd = randomHex(12)
+				generated, err := randomHex(12)
+				if err != nil {
+					return fmt.Errorf("generate initial admin password: %w", err)
+				}
+				initPwd = generated
 			}
 			hash, err := auth.HashPassword(initPwd)
 			if err != nil {
@@ -154,8 +159,12 @@ func Bootstrap(db *gorm.DB, cfg *config.ServerConfig) (*BootstrapResult, error) 
 			return err
 		}
 
-		// 4. Ensure JWT secret persisted in system_configs.
-		jwtSecret, err := ensureJWTSecret(tx)
+		// 4. Ensure JWT secret encrypted at rest in system_configs (P0-5).
+		kr, err := security.DefaultKeyRing()
+		if err != nil {
+			return fmt.Errorf("load keyring: %w", err)
+		}
+		jwtSecret, err := ensureJWTSecret(tx, kr)
 		if err != nil {
 			return err
 		}
@@ -232,31 +241,56 @@ func EnsureBuiltinProdPolicy(db *gorm.DB) error {
 	return nil
 }
 
-func ensureJWTSecret(db *gorm.DB) (string, error) {
+func ensureJWTSecret(db *gorm.DB, kr *security.KeyRing) (string, error) {
 	var row model.SystemConfig
 	err := db.Where("category = ? AND key = ?", "auth", "jwt_secret").First(&row).Error
 	if err == nil && strings.TrimSpace(row.Value) != "" {
-		return row.Value, nil
+		secret, err := kr.DecryptSecret(row.Value)
+		if err != nil {
+			// Fail closed: a wrong/missing master key must never silently mint a
+			// new JWT secret (that would invalidate sessions and could mask key
+			// loss). The message tells the operator exactly how to recover.
+			return "", fmt.Errorf("decrypt jwt_secret: %w (the AEGIS_MASTER_KEY used to start this server does not match the key that encrypted the stored secret; restore the original key via AEGIS_MASTER_KEY / AEGIS_MASTER_KEY_FILE, or if it is permanently lost, reset category='auth' key='jwt_secret' in system_configs to force a fresh secret — all existing sessions will be invalidated)", err)
+		}
+		// Idempotent migration: rewrite legacy plaintext rows in encrypted form.
+		if !strings.HasPrefix(row.Value, security.EncryptedPrefix) {
+			enc, err := kr.EncryptSecret(secret)
+			if err != nil {
+				return "", fmt.Errorf("encrypt jwt_secret: %w", err)
+			}
+			row.Value = enc
+			if err := db.Save(&row).Error; err != nil {
+				return "", fmt.Errorf("migrate jwt_secret: %w", err)
+			}
+		}
+		return secret, nil
 	}
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 		return "", fmt.Errorf("query jwt_secret: %w", err)
 	}
-	secret := randomHex(32)
+	plain, err := randomHex(32)
+	if err != nil {
+		return "", fmt.Errorf("generate jwt_secret: %w", err)
+	}
+	enc, err := kr.EncryptSecret(plain)
+	if err != nil {
+		return "", fmt.Errorf("encrypt jwt_secret: %w", err)
+	}
 	row = model.SystemConfig{
 		Category: "auth",
 		Key:      "jwt_secret",
-		Value:    secret,
+		Value:    enc,
 	}
 	if err := db.Save(&row).Error; err != nil {
 		return "", fmt.Errorf("save jwt_secret: %w", err)
 	}
-	return secret, nil
+	return plain, nil
 }
 
-func randomHex(numBytes int) string {
+func randomHex(numBytes int) (string, error) {
 	b := make([]byte, numBytes)
 	if _, err := rand.Read(b); err != nil {
-		return "aegis-fallback-secret-change-me"
+		return "", err // fail-closed: never fall back to a hardcoded secret
 	}
-	return hex.EncodeToString(b)
+	return hex.EncodeToString(b), nil
 }

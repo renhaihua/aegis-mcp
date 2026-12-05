@@ -31,6 +31,10 @@ func AuthMiddleware(userSvc *service.UserService) gin.HandlerFunc {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "refresh token cannot be used as access token"})
 			return
 		}
+		if err := userSvc.ValidateSession(claims.UserID, claims.TokenVersion); err != nil {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
+			return
+		}
 
 		meta := audit.MetaFrom(c.Request.Context())
 		meta.ActorType = "user"

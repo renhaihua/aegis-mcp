@@ -7,8 +7,10 @@ import (
 	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestIMAdaptersAndCallbackSignature(t *testing.T) {
@@ -62,5 +64,37 @@ func TestIMAdaptersAndCallbackSignature(t *testing.T) {
 	}
 	if err := VerifyCallbackSignature("cb-secret", ts, body, "deadbeef"); err == nil {
 		t.Fatal("expected invalid signature to be rejected")
+	}
+	if err := VerifyCallbackSignature("", ts, body, ""); err == nil {
+		t.Fatal("empty secret must fail closed (unsigned callbacks are forbidden)")
+	}
+}
+
+func TestCallbackGuardTimestampAndNonce(t *testing.T) {
+	g := NewCallbackGuard()
+	now := time.Now().Unix()
+	if err := g.ValidateTimestamp(strconv.FormatInt(now, 10)); err != nil {
+		t.Fatalf("fresh timestamp rejected: %v", err)
+	}
+	if err := g.ValidateTimestamp("not-a-number"); err == nil {
+		t.Fatal("malformed timestamp accepted")
+	}
+	if err := g.ValidateTimestamp(strconv.FormatInt(now-3600, 10)); err == nil {
+		t.Fatal("stale timestamp accepted")
+	}
+	if err := g.ValidateTimestamp(strconv.FormatInt(now+3600, 10)); err == nil {
+		t.Fatal("future timestamp accepted")
+	}
+	if g.ConsumeNonce("") {
+		t.Fatal("empty nonce accepted")
+	}
+	if !g.ConsumeNonce("nonce-1") {
+		t.Fatal("first nonce use rejected")
+	}
+	if g.ConsumeNonce("nonce-1") {
+		t.Fatal("nonce replay accepted")
+	}
+	if !g.ConsumeNonce("nonce-2") {
+		t.Fatal("distinct nonce rejected")
 	}
 }

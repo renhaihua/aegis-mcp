@@ -10,6 +10,7 @@ import AuditSettingsView from '../views/AuditSettingsView.vue'
 import LoginView from '../views/LoginView.vue'
 import ChangePasswordView from '../views/ChangePasswordView.vue'
 import SSOCallbackView from '../views/SSOCallbackView.vue'
+import NotFoundView from '../views/NotFoundView.vue'
 import { getToken, getUser } from '../api/client'
 
 const routes: RouteRecordRaw[] = [
@@ -84,6 +85,7 @@ const routes: RouteRecordRaw[] = [
           title: '审计与设置',
         },
       },
+      { path: ':pathMatch(.*)*', name: 'not-found', component: NotFoundView, meta: { title: '页面不存在' } },
     ],
   },
 ]

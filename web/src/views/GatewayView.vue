@@ -10,16 +10,25 @@
       <n-button size="small" type="primary" class="shrink-0" @click="openCreateModal">+ 注册上游 MCP</n-button>
     </div>
 
-    <!-- 内置 Provider 状态条 -->
+    <!-- 内置 Provider 状态条（含总开关） -->
     <div class="p-4 rounded-xl bg-slate-900/70 border border-slate-800 flex flex-wrap items-center justify-between gap-3">
       <div class="flex items-center gap-3">
-        <n-tag size="small" type="success" :bordered="false">Built-in</n-tag>
+        <n-tag size="small" :type="builtinEnabled ? 'success' : 'default'" :bordered="false">Built-in</n-tag>
         <div>
           <div class="text-sm font-medium text-slate-100">builtin_ops（内置运维与交付执行器）</div>
-          <div class="text-xs text-slate-400">提供 15 个开箱即用工具：pipeline_run、pipeline_rollback、search_logs、execute_command、mysql_query 等</div>
+          <div class="text-xs text-slate-400">
+            提供 14 个开箱即用工具：pipeline_run、pipeline_rollback、search_logs、execute_command、upload_file 等；
+            数据库工具需先在「审计与设置」中配置数据源后按需开放。
+          </div>
         </div>
       </div>
-      <n-tag size="small" type="info" :bordered="false">100% 穿透治理管道</n-tag>
+      <div class="flex items-center gap-3">
+        <n-tag size="small" type="info" :bordered="false">100% 穿透治理管道</n-tag>
+        <label class="flex items-center gap-2 text-xs text-slate-300">
+          {{ builtinEnabled ? '已挂载' : '已下线' }}
+          <n-switch :value="builtinEnabled" :loading="togglingBuiltin" @update:value="toggleBuiltin" />
+        </label>
+      </div>
     </div>
 
     <!-- 上游 MCP Server 列表 -->
@@ -54,8 +63,8 @@
                 <n-tag size="small" :bordered="false" :type="srv.environment === 'prod' ? 'error' : 'info'">{{ srv.environment }}</n-tag>
               </td>
               <td class="px-4 py-3 whitespace-nowrap">
-                <n-tag size="small" :bordered="false" :type="srv.status === 'online' ? 'success' : srv.status === 'offline' ? 'error' : 'default'">
-                  {{ srv.status }}
+                <n-tag size="small" :bordered="false" :type="!srv.enabled ? 'default' : srv.status === 'online' ? 'success' : srv.status === 'offline' ? 'error' : 'default'">
+                  {{ srv.enabled ? srv.status : 'disabled' }}
                 </n-tag>
                 <span class="ml-2 text-xs text-slate-400">{{ srv.tool_count }} 个工具</span>
               </td>
@@ -63,7 +72,16 @@
                 <n-button size="tiny" secondary @click="testServer(srv)">探测</n-button>
                 <n-button size="tiny" type="primary" secondary @click="syncServer(srv)">同步工具</n-button>
                 <n-button size="tiny" type="info" secondary @click="openToolsDrawer(srv)">工具管理</n-button>
-                <n-button size="tiny" type="error" quaternary @click="deleteServer(srv)">删除</n-button>
+                <n-button size="tiny" secondary @click="openEditModal(srv)">编辑</n-button>
+                <n-button size="tiny" :type="srv.enabled ? 'warning' : 'success'" quaternary @click="toggleServer(srv)">
+                  {{ srv.enabled ? '停用' : '启用' }}
+                </n-button>
+                <n-popconfirm @positive-click="deleteServer(srv)">
+                  <template #trigger>
+                    <n-button size="tiny" type="error" quaternary>删除</n-button>
+                  </template>
+                  确认移除上游「{{ srv.name }}」？其工具将立即从网关下线。
+                </n-popconfirm>
               </td>
             </tr>
           </tbody>
@@ -72,7 +90,7 @@
     </div>
 
     <!-- 注册上游 MCP Modal -->
-    <n-modal v-model:show="showCreate" preset="card" title="注册外部 Upstream MCP Server" style="width: 560px">
+    <n-modal v-model:show="showCreate" preset="card" :title="editingId ? '编辑 Upstream MCP Server' : '注册外部 Upstream MCP Server'" style="width: 560px">
       <div class="space-y-3">
         <div class="grid grid-cols-2 gap-3">
           <div>
@@ -94,13 +112,13 @@
         </div>
         <div>
           <label class="block text-xs text-slate-300 mb-1">上游鉴权 Headers（JSON，AES-256-GCM 加密存储）</label>
-          <n-input v-model:value="form.headersJSON" type="textarea" :rows="2" placeholder='{"Authorization": "Bearer ..."}' />
+          <n-input v-model:value="form.headersJSON" type="textarea" :rows="2" :placeholder="editingId ? '留空表示保留现有加密凭据' : '{&quot;Authorization&quot;: &quot;Bearer ...&quot;}'" />
         </div>
       </div>
       <template #footer>
         <div class="flex justify-end gap-2">
           <n-button @click="showCreate = false">取消</n-button>
-          <n-button type="primary" :loading="submitting" @click="handleCreate">保存并纳管</n-button>
+          <n-button type="primary" :loading="submitting" @click="handleCreate">{{ editingId ? '保存修改' : '保存并纳管' }}</n-button>
         </div>
       </template>
     </n-modal>
@@ -127,6 +145,11 @@
               </div>
             </div>
             <div class="text-xs text-slate-400">{{ t.description || '无描述' }}</div>
+            <details v-if="t.schema_json" class="text-[11px]">
+              <summary class="cursor-pointer text-slate-500 hover:text-sky-300 select-none">查看参数 Schema</summary>
+              <pre class="mt-1.5 p-2.5 rounded bg-slate-900 border border-slate-800 font-mono text-[11px] text-slate-300 whitespace-pre-wrap break-all">{{ prettySchema(t.schema_json) }}</pre>
+            </details>
+            <div v-else class="text-[11px] text-slate-600">该工具未上报参数 Schema</div>
           </div>
         </div>
       </n-drawer-content>
@@ -156,6 +179,50 @@ const showTools = ref(false)
 const activeServer = ref<any>(null)
 const tools = ref<any[]>([])
 
+const editingId = ref<number | null>(null)
+const builtinEnabled = ref(true)
+const togglingBuiltin = ref(false)
+let settingsCache: any = null
+
+function prettySchema(raw: string) {
+  try {
+    return JSON.stringify(JSON.parse(raw), null, 2)
+  } catch {
+    return raw
+  }
+}
+
+async function fetchSettings() {
+  try {
+    const resp = await apiFetch<{ data: any }>('/api/settings')
+    settingsCache = resp.data
+    builtinEnabled.value = resp.data?.builtin_ops_enabled !== false
+  } catch {
+    // settings 读取失败不影响上游列表展示
+  }
+}
+
+async function toggleBuiltin(value: boolean) {
+  if (!settingsCache) {
+    message.error('未能读取运行时设置，无法切换内置工具')
+    return
+  }
+  togglingBuiltin.value = true
+  try {
+    const resp = await apiFetch<{ data: any }>('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify({ ...settingsCache, builtin_ops_enabled: value }),
+    })
+    settingsCache = resp.data
+    builtinEnabled.value = value
+    message.success(value ? '内置运维工具已挂载到网关' : '内置运维工具已下线（重启后仍保持关闭）')
+  } catch (err: any) {
+    message.error(err?.message || '切换失败')
+  } finally {
+    togglingBuiltin.value = false
+  }
+}
+
 const transportOptions = [
   { label: 'Streamable HTTP', value: 'streamable_http' },
   { label: 'SSE', value: 'sse' },
@@ -180,8 +247,34 @@ async function fetchServers() {
 }
 
 function openCreateModal() {
+  editingId.value = null
   form.value = { name: '', transport: 'streamable_http', endpoint: '', environment: 'dev', headersJSON: '' }
   showCreate.value = true
+}
+
+function openEditModal(srv: any) {
+  editingId.value = srv.id
+  form.value = {
+    name: srv.name,
+    transport: srv.transport,
+    endpoint: srv.endpoint,
+    environment: srv.environment,
+    headersJSON: '',
+  }
+  showCreate.value = true
+}
+
+async function toggleServer(srv: any) {
+  try {
+    await apiFetch(`/api/upstream-servers/${srv.id}`, {
+      method: 'PUT',
+      body: JSON.stringify({ enabled: !srv.enabled }),
+    })
+    message.success(`上游 ${srv.name} 已${srv.enabled ? '停用' : '启用'}`)
+    await fetchServers()
+  } catch (err: any) {
+    message.error(err?.message || '切换失败')
+  }
 }
 
 async function handleCreate() {
@@ -200,21 +293,23 @@ async function handleCreate() {
   }
   submitting.value = true
   try {
-    await apiFetch('/api/upstream-servers', {
-      method: 'POST',
-      body: JSON.stringify({
-        name: form.value.name.trim(),
-        transport: form.value.transport,
-        endpoint: form.value.endpoint.trim(),
-        environment: form.value.environment,
-        headers,
-      }),
+    const isEdit = editingId.value !== null
+    const payload: Record<string, any> = {
+      name: form.value.name.trim(),
+      transport: form.value.transport,
+      endpoint: form.value.endpoint.trim(),
+      environment: form.value.environment,
+    }
+    if (Object.keys(headers).length > 0) payload.headers = headers
+    await apiFetch(isEdit ? `/api/upstream-servers/${editingId.value}` : '/api/upstream-servers', {
+      method: isEdit ? 'PUT' : 'POST',
+      body: JSON.stringify(payload),
     })
-    message.success('上游 MCP Server 已注册')
+    message.success(isEdit ? '上游 MCP Server 已更新' : '上游 MCP Server 已注册')
     showCreate.value = false
     await fetchServers()
   } catch (err: any) {
-    message.error(err?.message || '注册失败')
+    message.error(err?.message || (editingId.value ? '更新失败' : '注册失败'))
   } finally {
     submitting.value = false
   }
@@ -264,5 +359,8 @@ async function deleteServer(srv: any) {
   await fetchServers()
 }
 
-onMounted(fetchServers)
+onMounted(() => {
+  fetchServers()
+  fetchSettings()
+})
 </script>

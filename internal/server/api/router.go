@@ -12,6 +12,7 @@ import (
 	"aegis-mcp/internal/server/agent_client"
 	"aegis-mcp/internal/server/api/middleware"
 	"aegis-mcp/internal/server/service"
+	"aegis-mcp/internal/version"
 	"aegis-mcp/web"
 
 	"github.com/gin-gonic/gin"
@@ -37,12 +38,35 @@ type RouterDeps struct {
 	MetricsSvc  *service.MetricsService
 	SSOService  *service.SSOService
 	AgentClient *agent_client.Client
+	// OpsProvider is the built-in ops provider, used by the settings master
+	// switch to mount/unmount builtin_ops tools at runtime.
+	OpsProvider gateway.Provider
 }
 
 // NewRouter wires all REST API endpoints (strictly scoped to the 7 core modules)
 // and serves the embedded Vue 3 SPA.
+// startOfToday returns local midnight for the configured timezone. The
+// overview "today" counters must follow the operator's timezone instead of
+// the server's UTC offset.
+func startOfToday(settingsSvc *service.SettingsService) time.Time {
+	loc := time.Local
+	if settingsSvc != nil {
+		if cfg, err := settingsSvc.Load(); err == nil && cfg.Timezone != "" {
+			if resolved, err := service.LoadLocation(cfg.Timezone); err == nil {
+				loc = resolved
+			}
+		}
+	}
+	now := time.Now().In(loc)
+	return time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
+}
+
 func NewRouter(deps RouterDeps) *gin.Engine {
 	r := gin.Default()
+	// Do not trust client-supplied X-Forwarded-For unless a reverse proxy is
+	// explicitly configured. This keeps audit/rate-limit client IPs honest.
+	_ = r.SetTrustedProxies(nil)
+	r.Use(SecurityHeaders())
 
 	authH := NewAuthHandler(deps.UserSvc)
 	var ssoH *SSOHandler
@@ -50,7 +74,7 @@ func NewRouter(deps RouterDeps) *gin.Engine {
 		ssoH = NewSSOHandler(deps.SSOService)
 	}
 	nodeH := NewNodeHandler(deps.NodeSvc)
-	settingsH := NewSettingsHandler(deps.SettingsSvc, deps.NodeSvc, deps.Gateway)
+	settingsH := NewSettingsHandler(deps.SettingsSvc, deps.NodeSvc, deps.Gateway, deps.OpsProvider)
 	var tokenH *TokenHandler
 	if deps.TokenSvc != nil {
 		tokenH = NewTokenHandler(deps.TokenSvc)
@@ -69,7 +93,7 @@ func NewRouter(deps RouterDeps) *gin.Engine {
 	}
 	var opsH *OpsHandler
 	if deps.RepoSvc != nil && deps.PipelineSvc != nil && deps.ArtifactSvc != nil {
-		opsH = NewOpsHandler(deps.RepoSvc, deps.PipelineSvc, deps.ArtifactSvc)
+		opsH = NewOpsHandler(deps.RepoSvc, deps.PipelineSvc, deps.ArtifactSvc, deps.UserSvc)
 	}
 	var upstreamH *UpstreamHandler
 	if deps.UpstreamSvc != nil {
@@ -92,6 +116,7 @@ func NewRouter(deps RouterDeps) *gin.Engine {
 			c.JSON(http.StatusOK, gin.H{
 				"status":    "ok",
 				"service":   "aegis-server",
+				"version":   version.Version,
 				"providers": providers,
 			})
 		})
@@ -101,6 +126,7 @@ func NewRouter(deps RouterDeps) *gin.Engine {
 			apiGroup.GET("/auth/sso/providers", ssoH.ListProviders)
 			apiGroup.GET("/auth/sso/:provider/authorize", ssoH.Authorize)
 			apiGroup.GET("/auth/sso/:provider/callback", ssoH.Callback)
+			apiGroup.GET("/auth/sso/token", ssoH.ExchangeTokens)
 		}
 		if imH != nil {
 			apiGroup.POST("/im/callback/:channel", imH.HandleCallback)
@@ -117,7 +143,7 @@ func NewRouter(deps RouterDeps) *gin.Engine {
 			// 1. Overview
 			protected.GET("/overview", middleware.RequirePermission(deps.UserSvc, "overview:read"), func(c *gin.Context) {
 				var pendingApprovals, todayCalls, autoApproved, onlineNodes, totalNodes, upstreamServers int64
-				today := time.Now().Truncate(24 * time.Hour)
+				today := startOfToday(deps.SettingsSvc)
 
 				deps.DB.Model(&model.ApprovalRequest{}).Where("status = ?", "pending").Count(&pendingApprovals)
 				deps.DB.Model(&model.AuditLog{}).Where("kind IN ? AND created_at >= ?", []string{"mcp_tool", "upstream_mcp"}, today).Count(&todayCalls)
@@ -217,27 +243,27 @@ func NewRouter(deps RouterDeps) *gin.Engine {
 				repos := protected.Group("/repositories")
 				{
 					repos.GET("", middleware.RequirePermission(deps.UserSvc, "ops:read"), opsH.ListRepos)
-					repos.POST("", middleware.RequirePermission(deps.UserSvc, "ops:write"), opsH.CreateRepo)
-					repos.PUT("/:id", middleware.RequirePermission(deps.UserSvc, "ops:write"), opsH.UpdateRepo)
-					repos.DELETE("/:id", middleware.RequirePermission(deps.UserSvc, "ops:write"), opsH.DeleteRepo)
-					repos.POST("/:id/pull", middleware.RequirePermission(deps.UserSvc, "ops:write"), opsH.PullRepo)
+					repos.POST("", middleware.RequirePermission(deps.UserSvc, "ops:write:nonprod"), opsH.CreateRepo)
+					repos.PUT("/:id", middleware.RequirePermission(deps.UserSvc, "ops:write:nonprod"), opsH.UpdateRepo)
+					repos.DELETE("/:id", middleware.RequirePermission(deps.UserSvc, "ops:write:nonprod"), opsH.DeleteRepo)
+					repos.POST("/:id/pull", middleware.RequirePermission(deps.UserSvc, "ops:write:nonprod"), opsH.PullRepo)
 					repos.GET("/:id/branches", middleware.RequirePermission(deps.UserSvc, "ops:read"), opsH.RepoBranches)
 				}
 				pipelines := protected.Group("/pipelines")
 				{
 					pipelines.GET("", middleware.RequirePermission(deps.UserSvc, "ops:read"), opsH.ListPipelines)
-					pipelines.POST("", middleware.RequirePermission(deps.UserSvc, "ops:write"), opsH.CreatePipeline)
-					pipelines.PUT("/:id", middleware.RequirePermission(deps.UserSvc, "ops:write"), opsH.UpdatePipeline)
-					pipelines.DELETE("/:id", middleware.RequirePermission(deps.UserSvc, "ops:write"), opsH.DeletePipeline)
-					pipelines.POST("/:id/run", middleware.RequirePermission(deps.UserSvc, "ops:write"), opsH.RunPipeline)
+					pipelines.POST("", middleware.RequirePermission(deps.UserSvc, "ops:write:nonprod"), opsH.CreatePipeline)
+					pipelines.PUT("/:id", middleware.RequirePermission(deps.UserSvc, "ops:write:nonprod"), opsH.UpdatePipeline)
+					pipelines.DELETE("/:id", middleware.RequirePermission(deps.UserSvc, "ops:write:nonprod"), opsH.DeletePipeline)
+					pipelines.POST("/:id/run", middleware.RequirePermission(deps.UserSvc, "ops:write:nonprod"), opsH.RunPipeline)
 					pipelines.GET("/:id/artifacts", middleware.RequirePermission(deps.UserSvc, "ops:read"), opsH.ListArtifacts)
-					pipelines.POST("/:id/rollback", middleware.RequirePermission(deps.UserSvc, "ops:write"), opsH.RollbackPipeline)
+					pipelines.POST("/:id/rollback", middleware.RequirePermission(deps.UserSvc, "ops:write:nonprod"), opsH.RollbackPipeline)
 				}
 				histories := protected.Group("/deploy-histories")
 				{
 					histories.GET("", middleware.RequirePermission(deps.UserSvc, "ops:read"), opsH.ListHistories)
 					histories.GET("/:id", middleware.RequirePermission(deps.UserSvc, "ops:read"), opsH.GetHistory)
-					histories.POST("/:id/continue", middleware.RequirePermission(deps.UserSvc, "ops:write"), opsH.ContinueHistory)
+					histories.POST("/:id/continue", middleware.RequirePermission(deps.UserSvc, "ops:write:nonprod"), opsH.ContinueHistory)
 				}
 			} else {
 				protected.GET("/pipelines", middleware.RequirePermission(deps.UserSvc, "ops:read"), emptyList)
@@ -275,6 +301,7 @@ func NewRouter(deps RouterDeps) *gin.Engine {
 					tokens.PUT("/:id", middleware.RequirePermission(deps.UserSvc, "token:write"), tokenH.Update)
 					tokens.PATCH("/:id/status", middleware.RequirePermission(deps.UserSvc, "token:write"), tokenH.SetStatus)
 					tokens.DELETE("/:id", middleware.RequirePermission(deps.UserSvc, "token:write"), tokenH.Delete)
+					tokens.POST("/:id/rotate", middleware.RequirePermission(deps.UserSvc, "token:write"), tokenH.Rotate)
 					tokens.GET("/:id/usage", middleware.RequirePermission(deps.UserSvc, "token:read"), tokenH.Usage)
 				}
 			} else {
@@ -284,6 +311,8 @@ func NewRouter(deps RouterDeps) *gin.Engine {
 			// 7. Audit & Settings + RBAC
 			if auditH != nil {
 				protected.GET("/audit/logs", middleware.RequirePermission(deps.UserSvc, "audit:read"), auditH.ListLogs)
+				protected.GET("/audit/logs/:trace_id/replay", middleware.RequirePermission(deps.UserSvc, "audit:read"), auditH.Replay)
+				protected.GET("/audit/export.csv", middleware.RequirePermission(deps.UserSvc, "audit:read"), auditH.ExportCSV)
 			} else {
 				protected.GET("/audit/logs", middleware.RequirePermission(deps.UserSvc, "audit:read"), func(c *gin.Context) {
 					var logs []model.AuditLog

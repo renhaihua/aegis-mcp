@@ -43,7 +43,9 @@ func NewOpsProvider(
 func (p *OpsProvider) Name() string { return "builtin_ops" }
 
 func (p *OpsProvider) Tools() []gateway.ToolSpec {
-	return []gateway.ToolSpec{
+	// mysql_query is intentionally not exposed: no datasource execution path is
+	// configured yet, so exposing it would be a ghost tool (AUD-05).
+	specs := []gateway.ToolSpec{
 		{Provider: p.Name(), Name: "pipeline_list", Description: "List all configured deploy pipelines", HighRisk: false},
 		{Provider: p.Name(), Name: "pipeline_run", Description: "Build, upload, restart, health-check and auto-return failure logs", HighRisk: true},
 		{Provider: p.Name(), Name: "pipeline_status", Description: "Query status and per-node logs of a deploy history", HighRisk: false},
@@ -58,8 +60,11 @@ func (p *OpsProvider) Tools() []gateway.ToolSpec {
 		{Provider: p.Name(), Name: "search_logs", Description: "Search log files on target aegis-agent node", HighRisk: false},
 		{Provider: p.Name(), Name: "read_file", Description: "Read file contents on target aegis-agent node", HighRisk: false},
 		{Provider: p.Name(), Name: "list_directory", Description: "List directory entries on target aegis-agent node", HighRisk: false},
-		{Provider: p.Name(), Name: "mysql_query", Description: "Validate and run guarded SQL query (read-only by default)", HighRisk: true},
 	}
+	for i := range specs {
+		specs[i].SchemaJSON = opsToolSchema(specs[i].Name)
+	}
+	return specs
 }
 
 func (p *OpsProvider) Invoke(ctx context.Context, req gateway.CallRequest) (gateway.CallResult, error) {

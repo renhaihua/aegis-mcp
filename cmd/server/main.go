@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"os/signal"
 	"syscall"
 	"time"
@@ -22,6 +23,8 @@ import (
 	"aegis-mcp/internal/server/agent_client"
 	"aegis-mcp/internal/server/api"
 	"aegis-mcp/internal/server/service"
+
+	"github.com/gin-gonic/gin"
 )
 
 func main() {
@@ -31,6 +34,14 @@ func main() {
 	cfg, err := config.LoadServerConfig(*cfgPath)
 	if err != nil {
 		log.Fatalf("load config failed: %v", err)
+	}
+
+	// Gin defaults to debug mode, which logs every route and noisy warnings.
+	// Opt in explicitly with AEGIS_DEBUG=1 for local development.
+	if os.Getenv("AEGIS_DEBUG") == "1" || os.Getenv("AEGIS_DEBUG") == "true" {
+		gin.SetMode(gin.DebugMode)
+	} else {
+		gin.SetMode(gin.ReleaseMode)
 	}
 
 	db, err := database.Init(cfg.Database)
@@ -65,6 +76,7 @@ func main() {
 	repoSvc := service.NewRepositoryService(db)
 	artifactSvc := service.NewArtifactService(db, "data/artifacts")
 	pipelineSvc := service.NewPipelineService(db, nodeSvc, repoSvc, artifactSvc, agentClient)
+	pipelineSvc.SetAllowLocalBuild(cfg.Server.AllowLocalBuild)
 
 	lim, err := limiter.New(cfg.Limiter)
 	if err != nil {
@@ -85,7 +97,16 @@ func main() {
 	upstreamSvc := service.NewUpstreamService(db, gw, bootRes.JWTSecret)
 	metricsSvc := service.NewMetricsService(db)
 	gw.SetApprovalHook(approvalSvc)
-	gw.RegisterProvider(server.NewOpsProvider(nodeSvc, repoSvc, pipelineSvc, artifactSvc, agentClient))
+	opsProvider := server.NewOpsProvider(nodeSvc, repoSvc, pipelineSvc, artifactSvc, agentClient)
+	// Honour the builtin_ops master switch at startup: when disabled the tools
+	// are never mounted, so no policy misconfiguration can expose them.
+	builtinOpsEnabled := true
+	if rtCfg, err := settingsSvc.Load(); err == nil {
+		builtinOpsEnabled = rtCfg.BuiltinOpsEnabled
+	}
+	if builtinOpsEnabled {
+		gw.RegisterProvider(opsProvider)
+	}
 	upstreamSvc.RegisterAllEnabled()
 
 	// 1. Web Console & REST API (:8080)
@@ -107,18 +128,28 @@ func main() {
 		MetricsSvc:  metricsSvc,
 		SSOService:  ssoSvc,
 		AgentClient: agentClient,
+		OpsProvider: opsProvider,
 	})
 	webSrv := &http.Server{
-		Addr:    fmt.Sprintf(":%d", cfg.Server.WebPort),
-		Handler: router,
+		Addr:              fmt.Sprintf(":%d", cfg.Server.WebPort),
+		Handler:           router,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       60 * time.Second,
+		WriteTimeout:      120 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 
 	// 2. Unified MCP Gateway (:9090) supporting Streamable HTTP (/mcp) + SSE (/sse, /message)
 	// Protected by AgentToken SHA-256 Auth + IP brute-force lockout middleware.
 	mcpAuthMW := gateway.NewMCPAuthMiddleware(tokenSvc, auditWriter)
 	mcpHTTP := &http.Server{
-		Addr:    fmt.Sprintf(":%d", cfg.Server.MCPPort),
-		Handler: gateway.NewMCPHTTPHandler(gw, mcpAuthMW),
+		Addr:              fmt.Sprintf(":%d", cfg.Server.MCPPort),
+		Handler:           gateway.NewMCPHTTPHandler(gw, mcpAuthMW),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       60 * time.Second,
+		// SSE sessions are long-lived; keep write timeout generous.
+		WriteTimeout: 0,
+		IdleTimeout:  120 * time.Second,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -126,6 +157,7 @@ func main() {
 
 	approvalSvc.StartExpiryWorker(ctx)
 	auditSvc.StartRetentionWorker(ctx)
+	nodeSvc.StartHeartbeatWorker(ctx, 60*time.Second)
 
 	go func() {
 		log.Printf("[aegis-server] Web & REST listening on http://0.0.0.0:%d", cfg.Server.WebPort)

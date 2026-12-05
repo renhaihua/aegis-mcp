@@ -17,10 +17,11 @@ import (
 )
 
 var (
-	ErrApprovalNotFound    = errors.New("approval request not found")
-	ErrApprovalNotPending  = errors.New("approval request is no longer pending")
-	ErrApprovalExpired     = errors.New("approval request has expired")
-	ErrInvalidReviewAction = errors.New("decision must be 'approved' or 'rejected'")
+	ErrApprovalNotFound     = errors.New("approval request not found")
+	ErrApprovalNotPending   = errors.New("approval request is no longer pending")
+	ErrApprovalNotExecuting = errors.New("approval request is no longer in executing state")
+	ErrApprovalExpired      = errors.New("approval request has expired")
+	ErrInvalidReviewAction  = errors.New("decision must be 'approved' or 'rejected'")
 )
 
 // ApprovalListFilter filters approval requests for pagination.
@@ -123,13 +124,18 @@ func (s *ApprovalService) RecordAutoApproved(_ context.Context, in gateway.Appro
 }
 
 // GetStatus returns structured status info for the approval_status MCP tool.
-func (s *ApprovalService) GetStatus(_ context.Context, approvalID uint) (map[string]any, error) {
+// When actorID is non-zero it must match the Agent Token that created the
+// approval, closing the cross-token approval-status IDOR.
+func (s *ApprovalService) GetStatus(_ context.Context, approvalID uint, actorID uint) (map[string]any, error) {
 	var row model.ApprovalRequest
 	if err := s.db.First(&row, approvalID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrApprovalNotFound
 		}
 		return nil, err
+	}
+	if actorID > 0 && row.ActorID != actorID {
+		return nil, fmt.Errorf("approval %d belongs to a different token", approvalID)
 	}
 	// Auto-expire on read if past ExpiresAt.
 	if row.Status == "pending" && row.ExpiresAt != nil && s.nowFunc().After(*row.ExpiresAt) {
@@ -149,6 +155,20 @@ func (s *ApprovalService) GetStatus(_ context.Context, approvalID uint) (map[str
 		"expires_at":      row.ExpiresAt,
 		"updated_at":      row.UpdatedAt,
 	}, nil
+}
+
+// CanExecute verifies the approval was atomically transitioned to "executing"
+// by Review and is still in that state. Used by Gateway.ExecuteApproved as a
+// TOCTOU re-check before resuming a suspended tool call.
+func (s *ApprovalService) CanExecute(_ context.Context, approvalID uint) (bool, error) {
+	var row model.ApprovalRequest
+	if err := s.db.Select("status").First(&row, approvalID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return false, ErrApprovalNotFound
+		}
+		return false, err
+	}
+	return row.Status == "executing", nil
 }
 
 // List queries approvals with optional filters and pagination.
@@ -229,6 +249,18 @@ func (s *ApprovalService) Review(ctx context.Context, id uint, reviewerID uint, 
 		return nil, ErrApprovalExpired
 	}
 
+	// Atomically claim the pending approval. Only one reviewer (or IM callback)
+	// can win the pending -> executing transition.
+	cas := s.db.Model(&model.ApprovalRequest{}).
+		Where("id = ? AND status = ?", id, "pending").
+		Update("status", "executing")
+	if cas.Error != nil {
+		return nil, cas.Error
+	}
+	if cas.RowsAffected == 0 {
+		return nil, ErrApprovalNotPending
+	}
+
 	row.Status = decision
 	row.ReviewedBy = reviewerID
 	row.ReviewNote = strings.TrimSpace(note)
@@ -239,6 +271,7 @@ func (s *ApprovalService) Review(ctx context.Context, id uint, reviewerID uint, 
 		_ = json.Unmarshal([]byte(row.ArgumentsJSON), &args)
 		execRes := s.gw.ExecuteApproved(ctx, gateway.CallRequest{
 			TraceID:     row.TraceID,
+			ApprovalID:  row.ID,
 			ActorType:   row.ActorType,
 			ActorID:     row.ActorID,
 			ActorName:   row.ActorName,
@@ -249,6 +282,9 @@ func (s *ApprovalService) Review(ctx context.Context, id uint, reviewerID uint, 
 		})
 		resBytes, _ := json.Marshal(execRes)
 		row.ResultNote = string(resBytes)
+		if execRes.Code == "error" || execRes.Code == "denied" {
+			row.Status = "execution_failed"
+		}
 	}
 
 	if err := s.db.Save(&row).Error; err != nil {
@@ -272,9 +308,28 @@ func (s *ApprovalService) ExpireStale() (int64, error) {
 	return res.RowsAffected, res.Error
 }
 
-// StartExpiryWorker runs ExpireStale every minute until ctx is cancelled.
+// RecoverInterrupted marks approvals stuck in "executing" (e.g. server crash
+// after CAS but before final status write) as execution_failed so they cannot
+// be re-executed by a later approval_status poll or IM callback.
+func (s *ApprovalService) RecoverInterrupted(olderThan time.Duration) (int64, error) {
+	if olderThan <= 0 {
+		olderThan = 10 * time.Minute
+	}
+	cutoff := s.nowFunc().Add(-olderThan)
+	res := s.db.Model(&model.ApprovalRequest{}).
+		Where("status = ? AND updated_at < ?", "executing", cutoff).
+		Updates(map[string]any{
+			"status":      "execution_failed",
+			"result_note": `{"code":"execution_failed","message":"server interrupted execution; manual review required"}`,
+		})
+	return res.RowsAffected, res.Error
+}
+
+// StartExpiryWorker runs ExpireStale and RecoverInterrupted every minute until
+// ctx is cancelled. It also performs one recovery pass at startup.
 func (s *ApprovalService) StartExpiryWorker(ctx context.Context) {
 	go func() {
+		_, _ = s.RecoverInterrupted(10 * time.Minute)
 		ticker := time.NewTicker(1 * time.Minute)
 		defer ticker.Stop()
 		for {
@@ -283,6 +338,7 @@ func (s *ApprovalService) StartExpiryWorker(ctx context.Context) {
 				return
 			case <-ticker.C:
 				_, _ = s.ExpireStale()
+				_, _ = s.RecoverInterrupted(10 * time.Minute)
 			}
 		}
 	}()
@@ -382,11 +438,36 @@ func (s *ApprovalService) notifyIMPendingAsync(row model.ApprovalRequest, reason
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			if _, err := adapter.SendApprovalCard(ctx, card); err != nil {
+			msgID, err := adapter.SendApprovalCard(ctx, card)
+			if err != nil {
 				log.Printf("[approval-im] send %s card for approval #%d failed: %v", adapter.ChannelName(), row.ID, err)
+				return
 			}
+			s.recordIMMessage(row.ID, adapter.ChannelName(), msgID)
 		}()
 	}
+}
+
+// recordIMMessage persists the platform message id per channel so the original
+// card can be updated when the approval is resolved.
+func (s *ApprovalService) recordIMMessage(approvalID uint, channel, msgID string) {
+	if strings.TrimSpace(msgID) == "" {
+		return
+	}
+	var row model.ApprovalRequest
+	if err := s.db.Select("id", "im_message_id").First(&row, approvalID).Error; err != nil {
+		return
+	}
+	ids := map[string]string{}
+	if strings.TrimSpace(row.IMMessageID) != "" {
+		_ = json.Unmarshal([]byte(row.IMMessageID), &ids)
+	}
+	ids[channel] = msgID
+	raw, err := json.Marshal(ids)
+	if err != nil {
+		return
+	}
+	_ = s.db.Model(&model.ApprovalRequest{}).Where("id = ?", approvalID).Update("im_message_id", string(raw)).Error
 }
 
 func (s *ApprovalService) notifyIMStatusAsync(approvalID uint, status, reviewer string) {
@@ -394,12 +475,18 @@ func (s *ApprovalService) notifyIMStatusAsync(approvalID uint, status, reviewer 
 	if len(adapters) == 0 {
 		return
 	}
+	ids := map[string]string{}
+	var row model.ApprovalRequest
+	if err := s.db.Select("id", "im_message_id").First(&row, approvalID).Error; err == nil && strings.TrimSpace(row.IMMessageID) != "" {
+		_ = json.Unmarshal([]byte(row.IMMessageID), &ids)
+	}
 	for _, ad := range adapters {
 		adapter := ad
+		msgID := ids[adapter.ChannelName()]
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			if err := adapter.UpdateApprovalStatus(ctx, fmt.Sprintf("%d", approvalID), status, reviewer); err != nil {
+			if err := adapter.UpdateApprovalStatus(ctx, msgID, status, reviewer); err != nil {
 				log.Printf("[approval-im] update %s status for approval #%d failed: %v", adapter.ChannelName(), approvalID, err)
 			}
 		}()

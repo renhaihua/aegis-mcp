@@ -24,9 +24,26 @@ func NewApprovalHandler(approvalSvc *service.ApprovalService, auditSvc *service.
 	}
 }
 
+// normalizePagination clamps page/page_size into a sane range so a client
+// cannot ask for a 100k-row page and so the echoed values match what the
+// service actually used.
+func normalizePagination(page, pageSize int) (int, int) {
+	if page < 1 {
+		page = 1
+	}
+	if pageSize < 1 {
+		pageSize = 50
+	}
+	if pageSize > 200 {
+		pageSize = 200
+	}
+	return page, pageSize
+}
+
 func (h *ApprovalHandler) List(c *gin.Context) {
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 	pageSize, _ := strconv.Atoi(c.DefaultQuery("page_size", "50"))
+	page, pageSize = normalizePagination(page, pageSize)
 	items, total, err := h.approvalSvc.List(service.ApprovalListFilter{
 		Status:      c.Query("status"),
 		Provider:    c.Query("provider"),

@@ -454,6 +454,13 @@ func (s *PolicyService) Evaluate(_ context.Context, req gateway.PolicyEvalReques
 		res.Decision = gateway.PolicyEffectAutoApprove
 		res.MatchedPolicy = bestAutoApprove
 		res.Reason = fmt.Sprintf("auto-approved by policy %q (priority %d)", bestAutoApprove.Name, bestAutoApprove.Priority)
+		// A matching dry-run rule must still be observable even when a real
+		// auto-approve rule wins; otherwise dry-run evidence is silently lost.
+		if bestDryRun != nil {
+			res.DryRunHit = true
+			res.WouldHaveEffect = bestDryRun.Effect
+			res.Reason += fmt.Sprintf(" (dry-run policy %q would have decided %q)", bestDryRun.Name, bestDryRun.Effect)
+		}
 
 	case bestDryRun != nil:
 		res.Decision = gateway.PolicyEffectRequireApproval

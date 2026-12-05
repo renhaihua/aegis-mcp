@@ -42,6 +42,13 @@
       </div>
     </div>
 
+    <!-- 检索 -->
+    <div class="flex flex-wrap items-center gap-2">
+      <n-input v-model:value="search" clearable placeholder="按名称或前缀检索 Token" class="max-w-xs" />
+      <n-select v-model:value="statusFilter" class="max-w-[160px]" :options="statusFilterOptions" />
+      <span class="text-xs text-slate-500">共 {{ filteredTokens.length }} / {{ tokens.length }} 个</span>
+    </div>
+
     <!-- Token 列表 -->
     <div class="rounded-xl bg-slate-900/70 border border-slate-800 overflow-hidden">
       <div v-if="loading" class="p-8 text-center text-sm text-slate-400">正在加载 Agent Token...</div>
@@ -49,6 +56,7 @@
         <div class="text-sm text-slate-300">尚未签发任何 Agent Token</div>
         <div class="text-xs text-slate-500">点击右上角「签发 Token」为 Cursor / Claude Code 创建受限 MCP 凭证。</div>
       </div>
+      <div v-else-if="filteredTokens.length === 0" class="p-10 text-center text-sm text-slate-400">没有匹配的 Token</div>
       <div v-else class="overflow-x-auto">
         <table class="w-full text-left text-sm">
           <thead class="bg-slate-900/90 border-b border-slate-800 text-xs text-slate-400">
@@ -63,7 +71,7 @@
             </tr>
           </thead>
           <tbody class="divide-y divide-slate-800/70">
-            <tr v-for="tok in tokens" :key="tok.id" class="hover:bg-slate-800/30">
+            <tr v-for="tok in filteredTokens" :key="tok.id" class="hover:bg-slate-800/30">
               <td class="px-4 py-3">
                 <div class="font-medium text-slate-100">{{ tok.name }}</div>
                 <div class="text-xs font-mono text-slate-400 mt-0.5">{{ tok.token_prefix }}••••</div>
@@ -117,6 +125,12 @@
               <td class="px-4 py-3 text-right space-x-2 whitespace-nowrap">
                 <n-button size="tiny" secondary @click="openUsageDrawer(tok)">用量</n-button>
                 <n-button size="tiny" type="info" secondary @click="openEditModal(tok)">编辑</n-button>
+                <n-popconfirm @positive-click="handleRotate(tok)">
+                  <template #trigger>
+                    <n-button size="tiny" type="warning" secondary>轮换</n-button>
+                  </template>
+                  轮换后旧 Token 将在 24 小时宽限期后失效，新 Token 仅显示一次。确认轮换「{{ tok.name }}」？
+                </n-popconfirm>
                 <n-popconfirm @positive-click="handleDelete(tok)">
                   <template #trigger>
                     <n-button size="tiny" type="error" quaternary>吊销</n-button>
@@ -233,12 +247,38 @@
       </template>
     </n-modal>
 
+    <!-- Token 轮换结果 Modal -->
+    <n-modal v-model:show="showRotateModal" preset="card" title="Token 已轮换（请立即更新客户端）" style="width: 580px" :mask-closable="false">
+      <div class="space-y-4">
+        <n-alert type="warning" :bordered="false">
+          新 Token 仅显示一次。旧 Token 在宽限期内仍可用，到期后自动失效；如客户端已全部更新，可忽略宽限期。
+        </n-alert>
+        <div>
+          <div class="flex items-center justify-between mb-1.5">
+            <span class="text-xs text-slate-400">新 Token 明文</span>
+            <n-button size="tiny" type="primary" secondary @click="copyText(rotatedPlaintext, 'Token 已复制到剪贴板')">复制 Token</n-button>
+          </div>
+          <div class="p-3 rounded-lg bg-slate-950 border border-slate-800 font-mono text-xs text-emerald-300 break-all select-all">
+            {{ rotatedPlaintext }}
+          </div>
+        </div>
+        <div class="text-xs text-slate-400">
+          旧 Token 失效时间：<span class="font-mono text-slate-200">{{ rotatedGraceUntil || '已立即失效' }}</span>
+        </div>
+      </div>
+      <template #footer>
+        <div class="flex justify-end">
+          <n-button type="primary" @click="showRotateModal = false">我已妥善保存</n-button>
+        </div>
+      </template>
+    </n-modal>
+
     <!-- MCP 接入指南 Modal -->
     <n-modal v-model:show="showGuide" preset="card" title="AI Coding Agent MCP 接入指南" style="width: 580px">
       <div class="space-y-4 text-xs text-slate-300">
         <p class="text-slate-400">
-          所有 MCP 端点（<code class="text-sky-300">/mcp</code>、<code class="text-sky-300">/sse</code>、<code class="text-sky-300">/message</code>）均强制校验 Agent Token，支持
-          <code class="text-sky-300">Authorization: Bearer &lt;token&gt;</code> 请求头或 <code class="text-sky-300">?token=&lt;token&gt;</code> 查询参数。
+          所有 MCP 端点（<code class="text-sky-300">/mcp</code>、<code class="text-sky-300">/sse</code>、<code class="text-sky-300">/message</code>）均强制校验 Agent Token，只接受
+          <code class="text-sky-300">Authorization: Bearer &lt;token&gt;</code> 请求头（URL 查询参数已禁用，避免令牌泄漏到日志与浏览器历史）。
         </p>
         <div>
           <div class="text-slate-200 font-medium mb-1">1. Streamable HTTP（推荐）</div>
@@ -381,7 +421,7 @@ const editingToken = ref<TokenItem | null>(null)
 const submitting = ref(false)
 const form = ref({
   name: '',
-  scopes: ['builtin_ops:*'] as string[],
+  scopes: ['builtin_ops:*', 'aegis_core:*'] as string[],
   allowed_envs: ['dev', 'test'] as string[],
   rate_limit_per_min: 30,
   daily_budget: 500,
@@ -393,12 +433,35 @@ const showSecretModal = ref(false)
 const createdPlaintext = ref('')
 const showGuide = ref(false)
 
+const search = ref('')
+const statusFilter = ref<'all' | 'active' | 'inactive'>('all')
+const statusFilterOptions = [
+  { label: '全部状态', value: 'all' },
+  { label: '仅启用中', value: 'active' },
+  { label: '仅停用/过期', value: 'inactive' },
+]
+
+const showRotateModal = ref(false)
+const rotatedPlaintext = ref('')
+const rotatedGraceUntil = ref('')
+
+const filteredTokens = computed(() => {
+  const q = search.value.trim().toLowerCase()
+  return tokens.value.filter((t) => {
+    if (statusFilter.value === 'active' && (!t.enabled || t.expired)) return false
+    if (statusFilter.value === 'inactive' && t.enabled && !t.expired) return false
+    if (!q) return true
+    return t.name.toLowerCase().includes(q) || (t.token_prefix || '').toLowerCase().includes(q)
+  })
+})
+
 const showUsage = ref(false)
 const loadingUsage = ref(false)
 const usageData = ref<TokenUsageData | null>(null)
 
 const scopeOptions = [
   { label: 'builtin_ops:*（全部内置运维工具）', value: 'builtin_ops:*' },
+  { label: 'aegis_core:*（网关状态与审批轮询）', value: 'aegis_core:*' },
   { label: 'builtin_ops:search_logs（日志检索）', value: 'builtin_ops:search_logs' },
   { label: 'builtin_ops:pipeline_run（流水线执行）', value: 'builtin_ops:pipeline_run' },
   { label: 'builtin_ops:execute_command（命令执行）', value: 'builtin_ops:execute_command' },
@@ -455,7 +518,10 @@ const guideSSE = computed(() =>
     {
       mcpServers: {
         'aegis-mcp': {
-          url: `http://${window.location.hostname}:9090/sse?token=aegis_<your_token_here>`,
+          url: `http://${window.location.hostname}:9090/sse`,
+          headers: {
+            Authorization: 'Bearer aegis_<your_token_here>',
+          },
         },
       },
     },
@@ -498,7 +564,7 @@ function openCreateModal() {
   editingToken.value = null
   form.value = {
     name: '',
-    scopes: ['builtin_ops:*'],
+    scopes: ['builtin_ops:*', 'aegis_core:*'],
     allowed_envs: ['dev', 'test'],
     rate_limit_per_min: 30,
     daily_budget: 500,
@@ -580,6 +646,21 @@ async function handleToggleStatus(tok: TokenItem, enabled: boolean) {
     message.error(err?.message || '更新状态失败')
   } finally {
     togglingId.value = null
+  }
+}
+
+async function handleRotate(tok: TokenItem) {
+  try {
+    const resp = await apiFetch<{ data: { plaintext_token: string; previous_expires_at?: string | null } }>(
+      `/api/tokens/${tok.id}/rotate`,
+      { method: 'POST', body: JSON.stringify({ grace_hours: 24 }) },
+    )
+    rotatedPlaintext.value = resp.data.plaintext_token
+    rotatedGraceUntil.value = formatTime(new Date(Date.now() + 24 * 3600 * 1000).toISOString())
+    showRotateModal.value = true
+    await fetchTokens()
+  } catch (err: any) {
+    message.error(err?.message || '轮换失败')
   }
 }
 

@@ -3,9 +3,11 @@ package service
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"aegis-mcp/internal/model"
+	"aegis-mcp/internal/security"
 	"aegis-mcp/internal/server/agent_client"
 
 	"gorm.io/gorm"
@@ -49,6 +51,19 @@ func (s *NodeService) GetByName(name string) (*model.Node, error) {
 	return &node, nil
 }
 
+// encryptNodeToken encrypts the agent token at rest (P0-5). Already-encrypted
+// values are left untouched for idempotency.
+func encryptNodeToken(token string) (string, error) {
+	if token == "" {
+		return token, nil
+	}
+	kr, err := security.DefaultKeyRing()
+	if err != nil {
+		return "", err
+	}
+	return kr.EncryptSecret(token)
+}
+
 // Create creates a new node.
 func (s *NodeService) Create(node *model.Node) error {
 	if node.Port <= 0 {
@@ -60,11 +75,21 @@ func (s *NodeService) Create(node *model.Node) error {
 	if node.Status == "" {
 		node.Status = "unknown"
 	}
+	enc, err := encryptNodeToken(node.Token)
+	if err != nil {
+		return fmt.Errorf("encrypt node token: %w", err)
+	}
+	node.Token = enc
 	return s.db.Create(node).Error
 }
 
 // Update saves changes to an existing node.
 func (s *NodeService) Update(node *model.Node) error {
+	enc, err := encryptNodeToken(node.Token)
+	if err != nil {
+		return fmt.Errorf("encrypt node token: %w", err)
+	}
+	node.Token = enc
 	return s.db.Save(node).Error
 }
 
@@ -105,28 +130,60 @@ func (s *NodeService) ProbeCapabilities(ctx context.Context, id uint) (*agent_cl
 	return s.agentClient.Capabilities(ctx, node)
 }
 
-// BatchCheckHealth checks health of all registered nodes.
+// BatchCheckHealth checks health of all registered nodes with bounded
+// concurrency so a large fleet cannot exhaust sockets or block for minutes.
 func (s *NodeService) BatchCheckHealth(ctx context.Context) map[string]string {
 	nodes, _ := s.List()
 	results := make(map[string]string, len(nodes))
+	var mu sync.Mutex
+	sem := make(chan struct{}, 8)
+	var wg sync.WaitGroup
 	for i := range nodes {
-		node := &nodes[i]
-		now := time.Now()
-		resp, err := s.agentClient.CheckHealth(ctx, node)
-		if err != nil {
-			node.Status = "offline"
-			results[node.Name] = "offline"
-		} else {
-			node.Status = "online"
-			if resp.Version != "" {
-				node.AgentVersion = resp.Version
+		node := nodes[i]
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			now := time.Now()
+			resp, err := s.agentClient.CheckHealth(ctx, &node)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				node.Status = "offline"
+				results[node.Name] = "offline"
+			} else {
+				node.Status = "online"
+				if resp.Version != "" {
+					node.AgentVersion = resp.Version
+				}
+				results[node.Name] = "online"
 			}
-			results[node.Name] = "online"
-		}
-		node.LastCheckAt = &now
-		_ = s.db.Save(node).Error
+			node.LastCheckAt = &now
+			_ = s.db.Save(&node).Error
+		}()
 	}
+	wg.Wait()
 	return results
+}
+
+// StartHeartbeatWorker periodically refreshes node status until ctx is done.
+func (s *NodeService) StartHeartbeatWorker(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = 60 * time.Second
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				s.BatchCheckHealth(ctx)
+			}
+		}
+	}()
 }
 
 // GetAgentConfig fetches the runtime configuration from the node's agent.

@@ -18,6 +18,8 @@ type AuditListFilter struct {
 	Actor    string
 	Provider string
 	Kind     string
+	Action   string
+	ClientIP string
 	Decision string
 	Status   string
 	From     *time.Time
@@ -72,6 +74,12 @@ func (s *AuditService) List(f AuditListFilter) ([]model.AuditLog, int64, error) 
 	}
 	if v := strings.TrimSpace(f.Kind); v != "" {
 		q = q.Where("kind = ?", v)
+	}
+	if v := strings.TrimSpace(f.Action); v != "" {
+		q = q.Where("action LIKE ?", "%"+v+"%")
+	}
+	if v := strings.TrimSpace(f.ClientIP); v != "" {
+		q = q.Where("client_ip = ?", v)
 	}
 	if v := strings.TrimSpace(f.Decision); v != "" {
 		q = q.Where("decision = ?", v)
@@ -152,6 +160,71 @@ func (s *AuditService) GetReplay(approvalID uint) (*ApprovalReplay, error) {
 		PolicySnapshot:  snap,
 		ExecutionResult: execRes,
 		TraceLogs:       traceLogs,
+		TotalDurationMs: totalDur,
+	}, nil
+}
+
+// TraceReplay aggregates every audit record for one TraceID plus any approval
+// requests created under that trace, so operators can replay a call even when
+// it never produced an approval (denied, rate-limited, auto-approved).
+type TraceReplay struct {
+	TraceID         string           `json:"trace_id"`
+	TraceLogs       []model.AuditLog `json:"trace_logs"`
+	Approvals       []ApprovalView   `json:"approvals"`
+	TotalDurationMs int64            `json:"total_duration_ms"`
+}
+
+// GetTraceReplay builds a one-screen replay for an arbitrary TraceID.
+func (s *AuditService) GetTraceReplay(traceID string) (*TraceReplay, error) {
+	traceID = strings.TrimSpace(traceID)
+	if traceID == "" {
+		return nil, errors.New("trace_id is required")
+	}
+	var logs []model.AuditLog
+	if err := s.db.Where("trace_id = ?", traceID).Order("id ASC").Find(&logs).Error; err != nil {
+		return nil, err
+	}
+	if logs == nil {
+		logs = []model.AuditLog{}
+	}
+	var totalDur int64
+	for _, l := range logs {
+		totalDur += l.DurationMs
+	}
+
+	var rows []model.ApprovalRequest
+	if err := s.db.Where("trace_id = ?", traceID).Order("id ASC").Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	views := make([]ApprovalView, 0, len(rows))
+	if len(rows) > 0 {
+		userIDs := make([]uint, 0, len(rows))
+		for _, r := range rows {
+			if r.ReviewedBy > 0 {
+				userIDs = append(userIDs, r.ReviewedBy)
+			}
+		}
+		names := make(map[uint]string, len(userIDs))
+		if len(userIDs) > 0 {
+			var users []model.User
+			if err := s.db.Select("id", "username").Where("id IN ?", userIDs).Find(&users).Error; err == nil {
+				for _, u := range users {
+					names[u.ID] = u.Username
+				}
+			}
+		}
+		for _, r := range rows {
+			var args map[string]any
+			if strings.TrimSpace(r.ArgumentsJSON) != "" {
+				_ = json.Unmarshal([]byte(r.ArgumentsJSON), &args)
+			}
+			views = append(views, ApprovalView{ApprovalRequest: r, ReviewerName: names[r.ReviewedBy], Arguments: args})
+		}
+	}
+	return &TraceReplay{
+		TraceID:         traceID,
+		TraceLogs:       logs,
+		Approvals:       views,
 		TotalDurationMs: totalDur,
 	}, nil
 }

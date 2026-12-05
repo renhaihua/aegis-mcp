@@ -1,8 +1,15 @@
 # AegisMCP Server 最小启动配置
+#
+# 生产部署必须先设置外部主密钥（32 字节，hex 或 base64）：
+#   export AEGIS_MASTER_KEY=$(openssl rand -hex 32)
+#   # 或指向一个 0600 权限的密钥文件：export AEGIS_MASTER_KEY_FILE=/etc/aegis/master.key
+# 该密钥用于加密数据库中的 JWT Secret、节点 Token 与上游凭据；丢失将无法解密。
+# 未设置时服务会使用临时密钥启动并打印安全警告（仅适用于本地开发）。
 server:
   web_port: 8080           # Web 控制台与 REST API 端口
   mcp_port: 9090           # 统一 MCP 网关端口（Streamable HTTP + SSE）
   admin_token: ""          # 留空首次启动自动生成并持久化到数据库
+  allow_local_build: false # 服务端本地构建（BuildNodeID=0）默认关闭；生产应使用远程构建 Agent 节点
 
 database:
   driver: sqlite           # sqlite（默认） | postgres

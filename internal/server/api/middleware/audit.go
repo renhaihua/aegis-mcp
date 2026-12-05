@@ -69,7 +69,11 @@ func AuditMiddleware(writer *audit.AsyncWriter[model.AuditLog]) gin.HandlerFunc 
 		c.Request = c.Request.WithContext(ctx)
 		c.Header("X-Trace-ID", traceID)
 
-		params := collectRequestParams(c)
+		params, tooLarge := collectRequestParams(c)
+		if tooLarge {
+			c.AbortWithStatusJSON(413, gin.H{"error": "request body exceeds 8MB limit"})
+			return
+		}
 		rw := &auditResponseWriter{ResponseWriter: c.Writer}
 		c.Writer = rw
 		started := time.Now()
@@ -124,7 +128,7 @@ func AuditMiddleware(writer *audit.AsyncWriter[model.AuditLog]) gin.HandlerFunc 
 	}
 }
 
-func collectRequestParams(c *gin.Context) map[string]any {
+func collectRequestParams(c *gin.Context) (map[string]any, bool) {
 	params := make(map[string]any)
 	if q := c.Request.URL.Query(); len(q) > 0 {
 		params["query"] = q
@@ -132,15 +136,20 @@ func collectRequestParams(c *gin.Context) map[string]any {
 	switch c.Request.Method {
 	case "POST", "PUT", "PATCH", "DELETE":
 		if c.Request.Body == nil {
-			return params
+			return params, false
 		}
-		raw, err := io.ReadAll(io.LimitReader(c.Request.Body, maxRequestBodyBytes))
+		// Read one byte past the limit so an oversized body is detectable
+		// instead of silently truncated.
+		raw, err := io.ReadAll(io.LimitReader(c.Request.Body, maxRequestBodyBytes+1))
 		if err != nil {
-			return params
+			return params, false
+		}
+		if len(raw) > maxRequestBodyBytes {
+			return params, true
 		}
 		c.Request.Body = io.NopCloser(bytes.NewReader(raw))
 		if len(raw) == 0 {
-			return params
+			return params, false
 		}
 		if len(raw) > maxAuditBodyBytes {
 			params["body"] = map[string]any{
@@ -148,7 +157,7 @@ func collectRequestParams(c *gin.Context) map[string]any {
 				"bytes":      len(raw),
 				"preview":    string(raw[:maxAuditBodyBytes]),
 			}
-			return params
+			return params, false
 		}
 		var decoded any
 		if err := json.Unmarshal(raw, &decoded); err == nil {
@@ -157,5 +166,5 @@ func collectRequestParams(c *gin.Context) map[string]any {
 			params["body"] = string(raw)
 		}
 	}
-	return params
+	return params, false
 }

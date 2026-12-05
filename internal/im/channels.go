@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -22,6 +23,16 @@ type ChannelConfig struct {
 	WebhookURL string
 	AppKey     string
 	AppSecret  string
+	// APIBase overrides the platform OpenAPI base URL (used for card updates
+	// and for tests). Empty means the production endpoint.
+	APIBase string
+}
+
+func (c ChannelConfig) apiBase(fallback string) string {
+	if strings.TrimSpace(c.APIBase) != "" {
+		return strings.TrimRight(c.APIBase, "/")
+	}
+	return fallback
 }
 
 type baseWebhookAdapter struct {
@@ -40,6 +51,51 @@ func newBaseAdapter(name string, cfg ChannelConfig) baseWebhookAdapter {
 
 func (b *baseWebhookAdapter) ChannelName() string { return b.name }
 
+// webhookReply is the union of the business response envelopes returned by
+// DingTalk, Feishu and WeCom webhooks. All three answer HTTP 200 even when the
+// message was rejected, so the body MUST be inspected.
+type webhookReply struct {
+	ErrCode   *int   `json:"errcode"`
+	ErrMsg    string `json:"errmsg"`
+	Code      *int   `json:"code"`
+	Msg       string `json:"msg"`
+	Status    *int   `json:"status_code"`
+	MessageID string `json:"message_id"`
+	Data      struct {
+		MessageID string `json:"message_id"`
+	} `json:"data"`
+	AccessToken       string `json:"access_token"`
+	TenantAccessToken string `json:"tenant_access_token"`
+	ExpireIn          int    `json:"expireIn"`
+	ExpiresIn         int    `json:"expires_in"`
+}
+
+// businessError returns a non-nil error when the platform reported a business
+// failure (Feishu/WeCom use errcode, DingTalk uses errcode, some gateways use
+// code/status_code). A zero code means success.
+func (r webhookReply) businessError(platform string) error {
+	if r.ErrCode != nil && *r.ErrCode != 0 {
+		return fmt.Errorf("%s webhook rejected message: errcode=%d errmsg=%s", platform, *r.ErrCode, r.ErrMsg)
+	}
+	if r.Code != nil && *r.Code != 0 {
+		return fmt.Errorf("%s webhook rejected message: code=%d msg=%s", platform, *r.Code, r.Msg)
+	}
+	if r.Status != nil && *r.Status != 0 {
+		return fmt.Errorf("%s webhook rejected message: status_code=%d msg=%s", platform, *r.Status, r.Msg)
+	}
+	return nil
+}
+
+func (r webhookReply) messageID(platform string) string {
+	if r.Data.MessageID != "" {
+		return r.Data.MessageID
+	}
+	if r.MessageID != "" {
+		return r.MessageID
+	}
+	return fmt.Sprintf("%s_msg_%d", platform, time.Now().UnixNano())
+}
+
 func (b *baseWebhookAdapter) postWithRetry(ctx context.Context, targetURL string, payload any) (string, error) {
 	if strings.TrimSpace(targetURL) == "" {
 		return "", fmt.Errorf("%s webhook_url is empty", b.name)
@@ -57,11 +113,24 @@ func (b *baseWebhookAdapter) postWithRetry(ctx context.Context, targetURL string
 		req.Header.Set("Content-Type", "application/json")
 		resp, err := b.client.Do(req)
 		if err == nil {
+			body, readErr := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 			_ = resp.Body.Close()
-			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			if readErr != nil {
+				lastErr = fmt.Errorf("%s webhook response read failed: %w", b.name, readErr)
+			} else if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				lastErr = fmt.Errorf("%s webhook returned HTTP %d: %s", b.name, resp.StatusCode, truncateBody(body))
+			} else {
+				var reply webhookReply
+				if len(bytes.TrimSpace(body)) > 0 && json.Unmarshal(body, &reply) == nil {
+					if berr := reply.businessError(b.name); berr != nil {
+						// Business rejections are not transient: retrying the same
+						// payload will be rejected again, so fail fast.
+						return "", berr
+					}
+					return reply.messageID(b.name), nil
+				}
 				return fmt.Sprintf("%s_msg_%d", b.name, time.Now().UnixNano()), nil
 			}
-			lastErr = fmt.Errorf("%s webhook returned HTTP %d", b.name, resp.StatusCode)
 		} else {
 			lastErr = err
 		}
@@ -72,6 +141,51 @@ func (b *baseWebhookAdapter) postWithRetry(ctx context.Context, targetURL string
 		}
 	}
 	return "", lastErr
+}
+
+func truncateBody(body []byte) string {
+	const max = 256
+	s := strings.TrimSpace(string(body))
+	if len(s) > max {
+		return s[:max] + "..."
+	}
+	return s
+}
+
+// postJSON sends a JSON request and returns the decoded platform reply.
+func (b *baseWebhookAdapter) postJSON(ctx context.Context, method, targetURL string, headers map[string]string, payload any) (webhookReply, error) {
+	var reply webhookReply
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return reply, err
+	}
+	req, err := http.NewRequestWithContext(ctx, method, targetURL, bytes.NewReader(raw))
+	if err != nil {
+		return reply, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := b.client.Do(req)
+	if err != nil {
+		return reply, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	if err != nil {
+		return reply, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return reply, fmt.Errorf("%s api returned HTTP %d: %s", b.name, resp.StatusCode, truncateBody(body))
+	}
+	if err := json.Unmarshal(body, &reply); err != nil {
+		return reply, fmt.Errorf("%s api returned invalid JSON: %w", b.name, err)
+	}
+	if berr := reply.businessError(b.name); berr != nil {
+		return reply, berr
+	}
+	return reply, nil
 }
 
 // ---- DingTalk Adapter ----
@@ -113,6 +227,9 @@ func (d *DingTalkAdapter) SendApprovalCard(ctx context.Context, card ApprovalCar
 	return d.postWithRetry(ctx, target, payload)
 }
 
+// UpdateApprovalStatus notifies the channel that the approval was resolved.
+// DingTalk actionCards cannot be edited in place, so the update is delivered as
+// a follow-up markdown message referencing the decision.
 func (d *DingTalkAdapter) UpdateApprovalStatus(ctx context.Context, _ string, status, reviewer string) error {
 	payload := map[string]any{
 		"msgtype": "markdown",
@@ -164,7 +281,36 @@ func (f *FeishuAdapter) SendApprovalCard(ctx context.Context, card ApprovalCard)
 	return f.postWithRetry(ctx, f.cfg.WebhookURL, payload)
 }
 
-func (f *FeishuAdapter) UpdateApprovalStatus(ctx context.Context, _ string, status, reviewer string) error {
+func (f *FeishuAdapter) UpdateApprovalStatus(ctx context.Context, messageID, status, reviewer string) error {
+	// Real card update: Feishu lets a bot patch an interactive message in place
+	// via the OpenAPI, but only with a tenant_access_token (app credentials).
+	// The incoming webhook cannot update messages, so fall back to a follow-up
+	// text message when credentials or the message id are missing.
+	if strings.TrimSpace(messageID) != "" && strings.TrimSpace(f.cfg.AppKey) != "" && strings.TrimSpace(f.cfg.AppSecret) != "" {
+		token, err := f.tenantAccessToken(ctx)
+		if err == nil {
+			card := map[string]any{
+				"config": map[string]any{"wide_screen_mode": true},
+				"header": map[string]any{
+					"title":    map[string]string{"tag": "plain_text", "content": "AegisMCP 审批结果"},
+					"template": feishuStatusTemplate(status),
+				},
+				"elements": []map[string]any{
+					{"tag": "markdown", "content": fmt.Sprintf("**状态**：%s\n**审批人**：%s", status, reviewer)},
+				},
+			}
+			content, _ := json.Marshal(card)
+			body := map[string]any{"content": string(content)}
+			endpoint := fmt.Sprintf("%s/open-apis/im/v1/messages/%s", f.cfg.apiBase("https://open.feishu.cn"), url.PathEscape(messageID))
+			_, err = f.postJSON(ctx, http.MethodPatch, endpoint, map[string]string{
+				"Authorization": "Bearer " + token,
+			}, body)
+			if err == nil {
+				return nil
+			}
+			// Fall through to the webhook follow-up so operators still learn the outcome.
+		}
+	}
 	payload := map[string]any{
 		"msg_type": "text",
 		"content": map[string]string{
@@ -173,6 +319,33 @@ func (f *FeishuAdapter) UpdateApprovalStatus(ctx context.Context, _ string, stat
 	}
 	_, err := f.postWithRetry(ctx, f.cfg.WebhookURL, payload)
 	return err
+}
+
+func feishuStatusTemplate(status string) string {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "approved", "success":
+		return "green"
+	case "rejected", "failed", "execution_failed":
+		return "red"
+	default:
+		return "grey"
+	}
+}
+
+// tenantAccessToken exchanges app credentials for a Feishu tenant access token.
+func (f *FeishuAdapter) tenantAccessToken(ctx context.Context) (string, error) {
+	url := f.cfg.apiBase("https://open.feishu.cn") + "/open-apis/auth/v3/tenant_access_token/internal"
+	reply, err := f.postJSON(ctx, http.MethodPost, url, nil, map[string]string{
+		"app_id":     f.cfg.AppKey,
+		"app_secret": f.cfg.AppSecret,
+	})
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(reply.TenantAccessToken) == "" {
+		return "", fmt.Errorf("feishu returned an empty tenant_access_token")
+	}
+	return reply.TenantAccessToken, nil
 }
 
 // ---- WeCom Adapter ----
@@ -196,11 +369,18 @@ func (w *WeComAdapter) SendApprovalCard(ctx context.Context, card ApprovalCard) 
 	return w.postWithRetry(ctx, w.cfg.WebhookURL, payload)
 }
 
-func (w *WeComAdapter) UpdateApprovalStatus(ctx context.Context, _ string, status, reviewer string) error {
+func (w *WeComAdapter) UpdateApprovalStatus(ctx context.Context, messageID, status, reviewer string) error {
+	// WeCom group-webhook messages cannot be edited after delivery, so the
+	// resolution is posted as a follow-up that references the original message
+	// so operators can correlate the two in the chat.
+	ref := ""
+	if strings.TrimSpace(messageID) != "" {
+		ref = fmt.Sprintf("\n> 原消息：`%s`", messageID)
+	}
 	payload := map[string]any{
 		"msgtype": "markdown",
 		"markdown": map[string]string{
-			"content": fmt.Sprintf("### AegisMCP 审批更新\n> 状态：**%s**\n> 审批人：%s", status, reviewer),
+			"content": fmt.Sprintf("### AegisMCP 审批更新\n> 状态：**%s**\n> 审批人：%s%s", status, reviewer, ref),
 		},
 	}
 	_, err := w.postWithRetry(ctx, w.cfg.WebhookURL, payload)
@@ -208,9 +388,11 @@ func (w *WeComAdapter) UpdateApprovalStatus(ctx context.Context, _ string, statu
 }
 
 // VerifyCallbackSignature verifies HMAC-SHA256 signature on incoming IM callback payloads.
+// Fail-closed: an unconfigured secret is NEVER treated as "unsigned mode" —
+// accepting unsigned callbacks would let anyone forge approval decisions.
 func VerifyCallbackSignature(secret string, timestamp string, body []byte, providedSig string) error {
 	if strings.TrimSpace(secret) == "" {
-		return nil // unsigned mode when secret not configured
+		return errors.New("callback signature secret is not configured")
 	}
 	if strings.TrimSpace(providedSig) == "" {
 		return errors.New("missing callback signature")

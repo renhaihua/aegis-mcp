@@ -11,6 +11,7 @@ import (
 	"aegis-mcp/internal/audit"
 	"aegis-mcp/internal/limiter"
 	"aegis-mcp/internal/model"
+	"aegis-mcp/internal/version"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -22,11 +23,29 @@ type ToolSpec struct {
 	Name        string
 	Description string
 	HighRisk    bool
+	SchemaJSON  string // optional raw JSON Schema (object type); when set it replaces the generic fallback
+}
+
+// ResolvedContext is the authoritative execution context resolved from managed
+// entities (nodes, pipelines, upstream bindings). It overrides any client-reported
+// environment / node count before scope, policy and approval evaluation.
+type ResolvedContext struct {
+	Environment     string
+	GroupName       string
+	TargetNodeCount int
+	StrictOverride  bool
+}
+
+// ContextResolver is implemented by providers that can derive a trusted context
+// from their own data stores. Resolution failures are fail-closed.
+type ContextResolver interface {
+	ResolveContext(ctx context.Context, toolName string, args map[string]any) (ResolvedContext, error)
 }
 
 // CallRequest carries all context required by the unified governance pipeline.
 type CallRequest struct {
 	TraceID         string
+	ApprovalID      uint
 	ClientIP        string
 	ActorType       string
 	ActorID         uint
@@ -40,6 +59,7 @@ type CallRequest struct {
 	TargetNodeCount int
 	Provider        string
 	Environment     string
+	GroupName       string
 	ToolName        string
 	Arguments       map[string]any
 }
@@ -73,6 +93,9 @@ type Gateway struct {
 	sanitizer       *OutputSanitizer
 	auditWriter     *audit.AsyncWriter[model.AuditLog]
 	mcpServer       *server.MCPServer
+	// providerTools tracks the MCP tool names registered per provider so a
+	// provider can be refreshed or unregistered without leaking stale tools.
+	providerTools map[string][]string
 }
 
 // SetSanitizerRules updates the OutputSanitizer regex rules dynamically.
@@ -106,16 +129,19 @@ func New(lim limiter.Limiter, auditWriter *audit.AsyncWriter[model.AuditLog]) *G
 	}
 	mcpSrv := server.NewMCPServer(
 		"AegisMCP Gateway",
-		"0.1.0",
+		version.Version,
 		server.WithToolCapabilities(true),
 	)
 	g := &Gateway{
-		providers:   make(map[string]Provider),
-		limiter:     lim,
-		sanitizer:   NewOutputSanitizer(nil, 64*1024),
-		auditWriter: auditWriter,
-		mcpServer:   mcpSrv,
+		providers:     make(map[string]Provider),
+		limiter:       lim,
+		sanitizer:     NewOutputSanitizer(nil, 64*1024),
+		auditWriter:   auditWriter,
+		mcpServer:     mcpSrv,
+		providerTools: make(map[string][]string),
 	}
+	core := &coreProvider{gw: g}
+	g.RegisterInternalProvider(core)
 	g.registerCoreTools()
 	return g
 }
@@ -125,18 +151,42 @@ func (g *Gateway) MCPServer() *server.MCPServer {
 }
 
 func (g *Gateway) RegisterProvider(p Provider) {
+	g.registerProvider(p, true)
+}
+
+// RegisterInternalProvider registers a provider whose tools are invoked through
+// the governance pipeline but are not exposed as MCP tools by this method.
+func (g *Gateway) RegisterInternalProvider(p Provider) {
+	g.registerProvider(p, false)
+}
+
+func (g *Gateway) registerProvider(p Provider, exposeTools bool) {
+	name := p.Name()
 	g.mu.Lock()
-	g.providers[p.Name()] = p
+	if old, ok := g.providerTools[name]; ok && len(old) > 0 {
+		g.mcpServer.DeleteTools(old...)
+		delete(g.providerTools, name)
+	}
+	g.providers[name] = p
 	g.mu.Unlock()
 
+	if !exposeTools {
+		return
+	}
+	registered := make([]string, 0)
 	for _, spec := range p.Tools() {
 		specCopy := spec
-		tool := mcp.NewTool(
-			specCopy.Name,
-			mcp.WithDescription(specCopy.Description),
-			mcp.WithString("environment", mcp.Description("Target environment (dev, test, staging, prod)")),
-			mcp.WithNumber("target_node_count", mcp.Description("Optional number of target nodes affected by this operation")),
-		)
+		var tool mcp.Tool
+		if specCopy.SchemaJSON != "" {
+			tool = mcp.NewToolWithRawSchema(specCopy.Name, specCopy.Description, json.RawMessage(specCopy.SchemaJSON))
+		} else {
+			tool = mcp.NewTool(
+				specCopy.Name,
+				mcp.WithDescription(specCopy.Description),
+				mcp.WithString("environment", mcp.Description("Target environment (dev, test, staging, prod)")),
+				mcp.WithNumber("target_node_count", mcp.Description("Optional number of target nodes affected by this operation")),
+			)
+		}
 		g.mcpServer.AddTool(tool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			args := req.GetArguments()
 			env, _ := args["environment"].(string)
@@ -151,7 +201,34 @@ func (g *Gateway) RegisterProvider(p Provider) {
 			payload, _ := json.Marshal(callRes)
 			return mcp.NewToolResultText(string(payload)), nil
 		})
+		registered = append(registered, specCopy.Name)
 	}
+	g.mu.Lock()
+	g.providerTools[name] = registered
+	g.mu.Unlock()
+}
+
+// UnregisterProvider removes a provider and its exposed MCP tools immediately.
+func (g *Gateway) UnregisterProvider(name string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if tools, ok := g.providerTools[name]; ok && len(tools) > 0 {
+		g.mcpServer.DeleteTools(tools...)
+		delete(g.providerTools, name)
+	}
+	delete(g.providers, name)
+}
+
+// RefreshProvider re-reads a provider's tool list and replaces its exposed MCP
+// tools. Call after enabling/disabling upstream tools.
+func (g *Gateway) RefreshProvider(name string) {
+	g.mu.RLock()
+	p, ok := g.providers[name]
+	g.mu.RUnlock()
+	if !ok {
+		return
+	}
+	g.registerProvider(p, true)
 }
 
 func (g *Gateway) ListProviders() []string {
@@ -215,6 +292,37 @@ func (g *Gateway) Invoke(ctx context.Context, req CallRequest) CallResult {
 		}
 	}
 
+	// 0. Authoritative context resolution — before any scope / policy decision.
+	// A client may suggest environment/target_node_count, but providers that
+	// know the real resource state always override them. Resolution errors are
+	// fail-closed: the call is denied and audited.
+	g.mu.RLock()
+	resolverProvider, resolverFound := g.providers[req.Provider]
+	g.mu.RUnlock()
+	if resolverFound {
+		if resolver, ok := resolverProvider.(ContextResolver); ok {
+			rc, rcErr := resolver.ResolveContext(ctx, req.ToolName, req.Arguments)
+			if rcErr != nil {
+				res := CallResult{
+					Code:    "denied",
+					Message: fmt.Sprintf("context resolution failed: %v", rcErr),
+					TraceID: req.TraceID,
+				}
+				g.recordAudit(req, "denied", "error", res, time.Since(start))
+				return res
+			}
+			if rc.Environment != "" {
+				req.Environment = rc.Environment
+			}
+			if rc.GroupName != "" {
+				req.GroupName = rc.GroupName
+			}
+			if rc.TargetNodeCount > 0 {
+				req.TargetNodeCount = rc.TargetNodeCount
+			}
+		}
+	}
+
 	// 1. Scope & AllowedEnvs check for Agent Token calls (fail-closed on empty scopes).
 	if req.ActorType == "agent" && req.TokenID > 0 {
 		if !MatchScope(req.Scopes, req.Provider, req.ToolName) {
@@ -266,7 +374,12 @@ func (g *Gateway) Invoke(ctx context.Context, req CallRequest) CallResult {
 	dispatchDecision := "allowed"
 	var matchedPolicyID uint
 	var policySnapshot string
-	if pe != nil {
+	// Core self-service tools (gateway status / approval polling) are read-only
+	// governance introspection. They still pass scope, limiter and audit, but
+	// must not fall into the default manual-approval policy or they could never
+	// be polled from within an approval flow.
+	coreReadOnly := req.Provider == "aegis_core"
+	if !coreReadOnly && pe != nil {
 		evalRes, evalErr := pe.Evaluate(ctx, PolicyEvalRequest{
 			ActorType:   req.ActorType,
 			ActorName:   req.ActorName,
@@ -303,7 +416,7 @@ func (g *Gateway) Invoke(ctx context.Context, req CallRequest) CallResult {
 	}
 
 	// Defense-in-depth built-in production guard (never bypassable even if policy evaluator is nil or misconfigured).
-	if strings.EqualFold(req.Environment, "prod") && req.ActorType == "agent" {
+	if !coreReadOnly && strings.EqualFold(req.Environment, "prod") && req.ActorType == "agent" {
 		reason := "production write/ops actions require human approval (built-in AegisMCP policy)"
 		return g.suspendForApproval(ctx, req, matchedPolicyID, policySnapshot, reason, "success", start)
 	}
@@ -364,7 +477,20 @@ func (g *Gateway) ExecuteApproved(ctx context.Context, req CallRequest) CallResu
 	}
 	g.mu.RLock()
 	p, ok := g.providers[req.Provider]
+	ah := g.approvalHook
 	g.mu.RUnlock()
+	if req.ApprovalID > 0 && ah != nil {
+		canExecute, err := ah.CanExecute(ctx, req.ApprovalID)
+		if err != nil || !canExecute {
+			msg := fmt.Sprintf("approval %d is no longer valid for execution", req.ApprovalID)
+			if err != nil {
+				msg = err.Error()
+			}
+			res := CallResult{Code: "denied", Message: msg, TraceID: req.TraceID, ApprovalID: req.ApprovalID}
+			g.recordAudit(req, "approved_executed", "denied", res, time.Since(start))
+			return res
+		}
+	}
 	if !ok {
 		res := CallResult{
 			Code:    "error",
@@ -465,16 +591,20 @@ func (g *Gateway) recordAudit(req CallRequest, decision, status string, res Call
 	})
 }
 
-func (g *Gateway) registerCoreTools() {
-	pingTool := mcp.NewTool(
-		"aegis_gateway_status",
-		mcp.WithDescription("Return AegisMCP Gateway health, registered providers, and active governance mode."),
-	)
-	g.mcpServer.AddTool(pingTool, func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+// coreProvider exposes gateway self-service tools. They are dispatched through
+// the same Invoke pipeline (scope, limiter, policy, audit) as every other tool.
+type coreProvider struct{ gw *Gateway }
+
+func (p *coreProvider) Name() string      { return "aegis_core" }
+func (p *coreProvider) Tools() []ToolSpec { return nil }
+
+func (p *coreProvider) Invoke(ctx context.Context, req CallRequest) (CallResult, error) {
+	switch req.ToolName {
+	case "aegis_gateway_status":
 		info := map[string]any{
 			"status":    "ok",
 			"gateway":   "AegisMCP",
-			"providers": g.ListProviders(),
+			"providers": p.gw.ListProviders(),
 		}
 		if tok, ok := AgentTokenFromContext(ctx); ok {
 			info["agent_token"] = map[string]any{
@@ -483,7 +613,40 @@ func (g *Gateway) registerCoreTools() {
 				"token_prefix": tok.TokenPrefix,
 			}
 		}
-		payload, _ := json.Marshal(info)
+		return CallResult{Code: "ok", Data: info}, nil
+
+	case "approval_status":
+		approvalID := uint(extractIntArg(req.Arguments, "approval_id"))
+		if approvalID == 0 {
+			return CallResult{Code: "error", Message: "approval_id is required and must be > 0"}, nil
+		}
+		p.gw.mu.RLock()
+		ah := p.gw.approvalHook
+		p.gw.mu.RUnlock()
+		if ah == nil {
+			return CallResult{Code: "error", Message: "approval service is not configured on this gateway"}, nil
+		}
+		data, err := ah.GetStatus(ctx, approvalID, req.ActorID)
+		if err != nil {
+			return CallResult{Code: "error", Message: err.Error()}, nil
+		}
+		return CallResult{Code: "ok", ApprovalID: approvalID, Data: data}, nil
+	}
+	return CallResult{Code: "error", Message: "unknown core tool"}, nil
+}
+
+func (g *Gateway) registerCoreTools() {
+	pingTool := mcp.NewTool(
+		"aegis_gateway_status",
+		mcp.WithDescription("Return AegisMCP Gateway health, registered providers, and active governance mode."),
+	)
+	g.mcpServer.AddTool(pingTool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		callRes := g.Invoke(ctx, CallRequest{
+			Provider:  "aegis_core",
+			ToolName:  "aegis_gateway_status",
+			Arguments: req.GetArguments(),
+		})
+		payload, _ := json.Marshal(callRes)
 		return mcp.NewToolResultText(string(payload)), nil
 	})
 
@@ -493,37 +656,12 @@ func (g *Gateway) registerCoreTools() {
 		mcp.WithNumber("approval_id", mcp.Required(), mcp.Description("The approval_id returned when a tool call was suspended")),
 	)
 	g.mcpServer.AddTool(approvalStatusTool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		approvalID := uint(extractIntArg(req.GetArguments(), "approval_id"))
-		if approvalID == 0 {
-			payload, _ := json.Marshal(CallResult{
-				Code:    "error",
-				Message: "approval_id is required and must be > 0",
-			})
-			return mcp.NewToolResultText(string(payload)), nil
-		}
-		g.mu.RLock()
-		ah := g.approvalHook
-		g.mu.RUnlock()
-		if ah == nil {
-			payload, _ := json.Marshal(CallResult{
-				Code:    "error",
-				Message: "approval service is not configured on this gateway",
-			})
-			return mcp.NewToolResultText(string(payload)), nil
-		}
-		data, err := ah.GetStatus(ctx, approvalID)
-		if err != nil {
-			payload, _ := json.Marshal(CallResult{
-				Code:    "error",
-				Message: err.Error(),
-			})
-			return mcp.NewToolResultText(string(payload)), nil
-		}
-		payload, _ := json.Marshal(CallResult{
-			Code:       "ok",
-			ApprovalID: approvalID,
-			Data:       data,
+		callRes := g.Invoke(ctx, CallRequest{
+			Provider:  "aegis_core",
+			ToolName:  "approval_status",
+			Arguments: req.GetArguments(),
 		})
+		payload, _ := json.Marshal(callRes)
 		return mcp.NewToolResultText(string(payload)), nil
 	})
 }
@@ -546,29 +684,4 @@ func extractIntArg(args map[string]any, key string) int {
 	default:
 		return 0
 	}
-}
-
-// BuiltinOpsProvider exposes the built-in VM build/deploy/rollback/log tools behind the gateway.
-type BuiltinOpsProvider struct{}
-
-func NewBuiltinOpsProvider() *BuiltinOpsProvider {
-	return &BuiltinOpsProvider{}
-}
-
-func (b *BuiltinOpsProvider) Name() string { return "builtin_ops" }
-
-func (b *BuiltinOpsProvider) Tools() []ToolSpec {
-	return []ToolSpec{
-		{Provider: b.Name(), Name: "pipeline_run", Description: "Build, upload, restart, health-check and auto-return failure logs", HighRisk: true},
-		{Provider: b.Name(), Name: "execute_command", Description: "Execute guarded command on target aegis-agent node", HighRisk: true},
-		{Provider: b.Name(), Name: "upload_file", Description: "Upload artifact to target aegis-agent node", HighRisk: true},
-		{Provider: b.Name(), Name: "search_logs", Description: "Search log files on target aegis-agent node", HighRisk: false},
-	}
-}
-
-func (b *BuiltinOpsProvider) Invoke(_ context.Context, req CallRequest) (CallResult, error) {
-	return CallResult{
-		Code:    "ok",
-		Message: fmt.Sprintf("builtin_ops skeleton received tool=%s", req.ToolName),
-	}, nil
 }

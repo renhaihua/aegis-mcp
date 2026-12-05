@@ -51,12 +51,14 @@ func (f *fakeIDP) signIDToken(claims map[string]any) string {
 func newTestOIDCProvider(t *testing.T, idp *fakeIDP, baseURL string) *oidcProvider {
 	t.Helper()
 	return newOIDCProvider(ProviderConfig{
-		Name:         "oidc",
-		Enabled:      true,
-		ClientID:     "client-id",
-		ClientSecret: "client-secret",
-		Endpoint:     baseURL,
-		RedirectURI:  baseURL + "/cb",
+		Name:             "oidc",
+		Enabled:          true,
+		ClientID:         "client-id",
+		ClientSecret:     "client-secret",
+		Endpoint:         baseURL,
+		RedirectURI:      baseURL + "/cb",
+		ExpectedNonce:    "nonce-1",
+		ExpectedAudience: "client-id",
 	}, http.DefaultClient)
 }
 
@@ -81,6 +83,10 @@ func TestOIDCExchangeReturnsIdentity(t *testing.T) {
 				http.Error(w, "bad request", http.StatusBadRequest)
 				return
 			}
+			if r.Form.Get("code_verifier") != "verifier-123" {
+				http.Error(w, "missing pkce verifier", http.StatusBadRequest)
+				return
+			}
 			idToken := idp.signIDToken(map[string]any{
 				"sub":                "user-42",
 				"email":              "dev@example.com",
@@ -88,6 +94,8 @@ func TestOIDCExchangeReturnsIdentity(t *testing.T) {
 				"preferred_username": "devuser",
 				"iss":                idp.issuer,
 				"exp":                time.Now().Add(time.Hour).Unix(),
+				"aud":                []string{"client-id"},
+				"nonce":              "nonce-1",
 			})
 			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "access-1", "id_token": idToken})
 		default:
@@ -97,6 +105,9 @@ func TestOIDCExchangeReturnsIdentity(t *testing.T) {
 	defer srv.Close()
 
 	p := newTestOIDCProvider(t, idp, srv.URL)
+	sum := sha256.Sum256([]byte("verifier-123"))
+	p.cfg.CodeChallenge = base64.RawURLEncoding.EncodeToString(sum[:])
+	p.cfg.CodeVerifier = "verifier-123"
 	authURL, err := p.AuthorizeURL("st-123")
 	if err != nil {
 		t.Fatalf("AuthorizeURL: %v", err)
@@ -108,6 +119,9 @@ func TestOIDCExchangeReturnsIdentity(t *testing.T) {
 	q := parsed.Query()
 	if q.Get("client_id") != "client-id" || q.Get("state") != "st-123" || q.Get("redirect_uri") != srv.URL+"/cb" {
 		t.Fatalf("authorize url missing params: %s", authURL)
+	}
+	if q.Get("code_challenge") != p.cfg.CodeChallenge || q.Get("code_challenge_method") != "S256" {
+		t.Fatalf("authorize url missing PKCE challenge: %s", authURL)
 	}
 
 	ident, err := p.Exchange(context.Background(), "good-code")
@@ -156,9 +170,14 @@ func TestOIDCRejectsTamperedIDToken(t *testing.T) {
 func TestOIDCRejectsExpiredAndWrongIssuer(t *testing.T) {
 	idp := newFakeIDP("https://idp.example.com")
 	cases := map[string]map[string]any{
-		"expired":   {"sub": "u", "iss": idp.issuer, "exp": time.Now().Add(-time.Minute).Unix()},
-		"wrongiss":  {"sub": "u", "iss": "https://evil.example.com", "exp": time.Now().Add(time.Hour).Unix()},
-		"nosubject": {"iss": idp.issuer, "exp": time.Now().Add(time.Hour).Unix()},
+		"expired":    {"sub": "u", "iss": idp.issuer, "exp": time.Now().Add(-time.Minute).Unix(), "aud": []string{"client-id"}, "nonce": "nonce-1"},
+		"wrongiss":   {"sub": "u", "iss": "https://evil.example.com", "exp": time.Now().Add(time.Hour).Unix(), "aud": []string{"client-id"}, "nonce": "nonce-1"},
+		"nosubject":  {"iss": idp.issuer, "exp": time.Now().Add(time.Hour).Unix(), "aud": []string{"client-id"}, "nonce": "nonce-1"},
+		"noexp":      {"sub": "u", "iss": idp.issuer, "aud": []string{"client-id"}, "nonce": "nonce-1"},
+		"noaud":      {"sub": "u", "iss": idp.issuer, "exp": time.Now().Add(time.Hour).Unix(), "nonce": "nonce-1"},
+		"wrongaud":   {"sub": "u", "iss": idp.issuer, "exp": time.Now().Add(time.Hour).Unix(), "aud": []string{"other-client"}, "nonce": "nonce-1"},
+		"nononce":    {"sub": "u", "iss": idp.issuer, "exp": time.Now().Add(time.Hour).Unix(), "aud": []string{"client-id"}},
+		"wrongnonce": {"sub": "u", "iss": idp.issuer, "exp": time.Now().Add(time.Hour).Unix(), "aud": []string{"client-id"}, "nonce": "replayed"},
 	}
 	for name, claims := range cases {
 		t.Run(name, func(t *testing.T) {

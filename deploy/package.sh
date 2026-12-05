@@ -83,7 +83,7 @@ build_bin() {
   (
     cd "$ROOT_DIR"
     CGO_ENABLED=0 GOOS=linux GOARCH="$arch" \
-      go build -trimpath -ldflags "-s -w" -o "$out" "$pkg"
+      go build -trimpath -ldflags "-s -w -X aegis-mcp/internal/version.Version=$VERSION" -o "$out" "$pkg"
   )
 }
 

@@ -96,7 +96,7 @@ func (m *MCPAuthMiddleware) Wrap(next http.Handler) http.Handler {
 			m.recordAuthFailure(traceID, ip, r.URL.Path, "unauthorized", "missing MCP agent token", m.nowFunc().Sub(start))
 			resp := map[string]any{
 				"code":     "unauthorized",
-				"message":  "missing MCP agent token (provide Authorization: Bearer <token> or ?token=<token>)",
+				"message":  "missing MCP agent token (provide Authorization: Bearer <token>)",
 				"trace_id": traceID,
 			}
 			if locked {
@@ -212,9 +212,8 @@ func extractMCPToken(r *http.Request) string {
 			return tok
 		}
 	}
-	if q := strings.TrimSpace(r.URL.Query().Get("token")); q != "" {
-		return q
-	}
+	// Query-string tokens are deliberately not accepted: URLs leak into logs,
+	// browser history and proxy access logs.
 	return ""
 }
 

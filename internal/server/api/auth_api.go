@@ -1,7 +1,10 @@
 package api
 
 import (
+	"encoding/json"
 	"net/http"
+	"sync"
+	"time"
 
 	"aegis-mcp/internal/model"
 	"aegis-mcp/internal/server/api/middleware"
@@ -16,12 +19,13 @@ type loginRequest struct {
 }
 
 type userInfo struct {
-	ID            uint   `json:"id"`
-	Username      string `json:"username"`
-	RoleID        uint   `json:"role_id"`
-	RoleName      string `json:"role_name"`
-	MustChangePwd bool   `json:"must_change_pwd"`
-	Enabled       bool   `json:"enabled"`
+	ID            uint     `json:"id"`
+	Username      string   `json:"username"`
+	RoleID        uint     `json:"role_id"`
+	RoleName      string   `json:"role_name"`
+	MustChangePwd bool     `json:"must_change_pwd"`
+	Enabled       bool     `json:"enabled"`
+	Permissions   []string `json:"permissions"`
 }
 
 type loginResponse struct {
@@ -33,13 +37,58 @@ type loginResponse struct {
 // AuthHandler handles login, refresh, profile, and password changes.
 type AuthHandler struct {
 	userSvc *service.UserService
+
+	mu       sync.Mutex
+	failures map[string][]time.Time
 }
 
+const (
+	loginMaxFailures = 5
+	loginWindow      = 5 * time.Minute
+)
+
 func NewAuthHandler(userSvc *service.UserService) *AuthHandler {
-	return &AuthHandler{userSvc: userSvc}
+	return &AuthHandler{userSvc: userSvc, failures: make(map[string][]time.Time)}
+}
+
+// loginAllowed reports whether key is currently locked out and prunes old
+// failures. A key is the client IP plus username so one account cannot be
+// brute-forced from a single address.
+func (h *AuthHandler) loginAllowed(key string, now time.Time) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	cutoff := now.Add(-loginWindow)
+	kept := h.failures[key][:0]
+	for _, t := range h.failures[key] {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) == 0 {
+		delete(h.failures, key)
+		return true
+	}
+	h.failures[key] = kept
+	return len(kept) < loginMaxFailures
+}
+
+func (h *AuthHandler) recordLoginFailure(key string, now time.Time) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.failures[key] = append(h.failures[key], now)
+}
+
+func (h *AuthHandler) clearLoginFailures(key string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	delete(h.failures, key)
 }
 
 func toUserInfo(u *model.User) userInfo {
+	perms := []string{}
+	if u.Role.ID != 0 {
+		_ = json.Unmarshal([]byte(u.Role.Permissions), &perms)
+	}
 	return userInfo{
 		ID:            u.ID,
 		Username:      u.Username,
@@ -47,6 +96,7 @@ func toUserInfo(u *model.User) userInfo {
 		RoleName:      u.Role.Name,
 		MustChangePwd: u.MustChangePwd,
 		Enabled:       u.Enabled,
+		Permissions:   perms,
 	}
 }
 
@@ -56,11 +106,19 @@ func (h *AuthHandler) Login(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "username and password are required"})
 		return
 	}
+	key := c.ClientIP() + "|" + req.Username
+	if !h.loginAllowed(key, time.Now()) {
+		c.Header("Retry-After", "300")
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": "too many failed login attempts; try again later"})
+		return
+	}
 	access, refresh, user, err := h.userSvc.Login(req.Username, req.Password)
 	if err != nil {
+		h.recordLoginFailure(key, time.Now())
 		c.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
 		return
 	}
+	h.clearLoginFailures(key)
 	c.JSON(http.StatusOK, loginResponse{
 		AccessToken:  access,
 		RefreshToken: refresh,

@@ -10,7 +10,7 @@ import (
 // Decision is returned by Limiter.Allow with structured metadata for AI Agent self-recovery.
 type Decision struct {
 	Allowed bool      `json:"allowed"`
-	Code    string    `json:"code,omitempty"`     // rate_limit_exceeded | daily_budget_exceeded
+	Code    string    `json:"code,omitempty"` // rate_limit_exceeded | daily_budget_exceeded
 	Limit   int       `json:"limit,omitempty"`
 	Current int       `json:"current,omitempty"`
 	ResetAt time.Time `json:"reset_at,omitempty"`

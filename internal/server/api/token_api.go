@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"time"
 
 	"aegis-mcp/internal/server/api/middleware"
 	"aegis-mcp/internal/server/service"
@@ -110,6 +111,31 @@ func (h *TokenHandler) Delete(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"status": "deleted"})
+}
+
+// Rotate issues a new secret and keeps the previous one valid for a grace
+// window. The plaintext is returned exactly once.
+func (h *TokenHandler) Rotate(c *gin.Context) {
+	id, err := parseUintParam(c, "id")
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid token id"})
+		return
+	}
+	var body struct {
+		GraceHours int `json:"grace_hours"`
+	}
+	_ = c.ShouldBindJSON(&body)
+	grace := time.Duration(body.GraceHours) * time.Hour
+	res, err := h.svc.Rotate(id, grace)
+	if err != nil {
+		if errors.Is(err, service.ErrTokenNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": res})
 }
 
 func (h *TokenHandler) Usage(c *gin.Context) {

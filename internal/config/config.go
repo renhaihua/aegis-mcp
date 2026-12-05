@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
@@ -20,6 +21,9 @@ type ServerSection struct {
 	WebPort    int    `yaml:"web_port"`
 	MCPPort    int    `yaml:"mcp_port"`
 	AdminToken string `yaml:"admin_token"`
+	// AllowLocalBuild enables server-side local builds (BuildNodeID=0). It is
+	// disabled by default because local builds bypass Agent host guards.
+	AllowLocalBuild bool `yaml:"allow_local_build"`
 }
 
 type DatabaseSection struct {
@@ -50,6 +54,10 @@ type AgentConfig struct {
 type AgentSection struct {
 	Port  int    `yaml:"port"`
 	Token string `yaml:"token"`
+	// TLSCertFile/TLSKeyFile enable HTTPS for the Agent REST API. Both must be
+	// set together; serving plaintext in production is rejected at startup.
+	TLSCertFile string `yaml:"tls_cert_file"`
+	TLSKeyFile  string `yaml:"tls_key_file"`
 }
 
 type SecuritySection struct {
@@ -135,6 +143,11 @@ func LoadAgentConfig(path string) (*AgentConfig, error) {
 	}
 	if cfg.Agent.Port <= 0 {
 		cfg.Agent.Port = 9100
+	}
+	// Environment override keeps secrets out of config files (Docker Compose /
+	// systemd EnvironmentFile). An explicitly exported AEGIS_AGENT_TOKEN wins.
+	if v := strings.TrimSpace(os.Getenv("AEGIS_AGENT_TOKEN")); v != "" {
+		cfg.Agent.Token = v
 	}
 	if cfg.Upload.MaxSizeMB <= 0 {
 		cfg.Upload.MaxSizeMB = 200

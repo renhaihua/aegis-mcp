@@ -14,8 +14,13 @@ import (
 	"aegis-mcp/internal/security"
 )
 
-// validBranchRe restricts branch names to safe characters.
-var validBranchRe = regexp.MustCompile(`^[\w.\-/]+$`)
+// validBranchRe restricts branch names to safe characters. A leading dash or
+// ".." is rejected separately so git never interprets the value as an option.
+var validBranchRe = regexp.MustCompile(`^[A-Za-z0-9][\w.\-/]*$`)
+
+func validGitRef(ref string) bool {
+	return validBranchRe.MatchString(ref) && !strings.Contains(ref, "..")
+}
 
 // GitHandler handles Git operations.
 type GitHandler struct {
@@ -51,7 +56,7 @@ func (h *GitHandler) HandleGitPull(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "branch is required")
 		return
 	}
-	if !validBranchRe.MatchString(req.Branch) {
+	if !validGitRef(req.Branch) {
 		writeError(w, http.StatusBadRequest, "invalid branch name: %s", req.Branch)
 		return
 	}
@@ -60,7 +65,7 @@ func (h *GitHandler) HandleGitPull(w http.ResponseWriter, r *http.Request) {
 	if remote == "" {
 		remote = "origin"
 	}
-	if !validBranchRe.MatchString(remote) {
+	if !validGitRef(remote) {
 		writeError(w, http.StatusBadRequest, "invalid remote name: %s", remote)
 		return
 	}

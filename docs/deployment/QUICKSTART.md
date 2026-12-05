@@ -51,10 +51,18 @@ make build
 cp aegis.yaml.example aegis.yaml
 cp aegis-agent.yaml.example aegis-agent.yaml
 
-# 3. 启动 Server（Web :8080，MCP :9090）
+# 3. 设置主密钥（加密 DB 中的 JWT Secret / 节点 Token / 上游凭据）
+export AEGIS_MASTER_KEY=$(openssl rand -hex 32)
+# 或写入 0600 文件后：export AEGIS_MASTER_KEY_FILE=/path/to/master.key
+
+# 4. 把 aegis-agent.yaml 中的占位 Token 替换为强随机值（>= 32 字节）
+AGENT_TOKEN=$(openssl rand -hex 32)
+sed -i.bak "s|REPLACE_WITH_STRONG_RANDOM_TOKEN|$AGENT_TOKEN|" aegis-agent.yaml
+
+# 5. 启动 Server（Web :8080，MCP :9090）
 ./bin/aegis-server -config aegis.yaml
 
-# 4.（可选）启动一个 Agent 节点执行器
+# 6.（可选）启动一个 Agent 节点执行器
 ./bin/aegis-agent -config aegis-agent.yaml
 ```
 
@@ -63,6 +71,8 @@ cp aegis-agent.yaml.example aegis-agent.yaml
 - 停止：Ctrl+C（SIGINT/SIGTERM 会优雅退出）。
 
 > `aegis-server` 为单二进制，前端静态资源已通过 `web/embed.go` 内嵌，无需单独部署 Web。
+> **主密钥必须持久化**：未设置时服务会用临时密钥启动（日志有安全警告），重启后已加密数据无法解密。
+> Agent 若仍使用占位 Token 会直接拒绝启动。
 
 ---
 
@@ -71,14 +81,22 @@ cp aegis-agent.yaml.example aegis-agent.yaml
 前置：Docker + Docker Compose。
 
 ```bash
-# 构建镜像并以服务方式启动 aegis-server
+# 1. 生成密钥环境变量（必须，否则 compose 会拒绝启动）
+cp .env.example .env
+sed -i.bak "s|^AEGIS_MASTER_KEY=.*|AEGIS_MASTER_KEY=$(openssl rand -hex 32)|" .env
+sed -i.bak "s|^AEGIS_AGENT_TOKEN=.*|AEGIS_AGENT_TOKEN=$(openssl rand -hex 32)|" .env
+
+# 2. 构建镜像并以服务方式启动 aegis-server
 docker compose up -d --build
 
-# 查看初始管理员密码
+# 3. 查看初始管理员密码
 docker compose logs -f aegis-server
 
-# 浏览器打开 http://127.0.0.1:8080
+# 4. 浏览器打开 http://127.0.0.1:8080
 ```
+
+- `AEGIS_MASTER_KEY` 用于加密数据库中的 JWT Secret / 节点 Token / 上游凭据，**请备份 `.env`**；
+- `AEGIS_AGENT_TOKEN` 是启用 Agent 节点时使用的鉴权令牌，需与 Server 端登记的 token 一致；
 
 常用命令：
 
@@ -119,6 +137,14 @@ sudo ./install.sh       # 检测非 root 会给出使用 sudo 的提示
 
 `install.sh` 会：创建 `aegis` 系统用户/组、把二进制安装到 `/opt/aegis/`、配置放到 `/etc/aegis/`、
 数据放到 `/var/lib/aegis/`、安装并 enable systemd 单元、执行 `systemctl daemon-reload`。脚本**幂等**，可重复执行。
+
+它还会自动完成两项安全初始化（幂等，已存在则保留）：
+
+- 生成 `/etc/aegis/aegis.env`，内含 `AEGIS_MASTER_KEY`（0600/0640，属主 root），systemd 单元通过 `EnvironmentFile` 加载；
+- 把 `aegis-agent.yaml` 中的占位 Token 替换为 `openssl rand -hex 32` 生成的强口令，并写入 `/etc/aegis/agent.token`。
+
+> **请务必备份 `/etc/aegis/aegis.env`**：主密钥丢失后，数据库中的 JWT Secret / 节点 Token / 上游凭据将无法解密。
+> 登记 Agent 节点时，从 `/etc/aegis/agent.token` 读取 token 填入 Server 端。
 
 常用运维命令：
 

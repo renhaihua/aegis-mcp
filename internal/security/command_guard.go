@@ -2,8 +2,60 @@ package security
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 )
+
+// dangerousEnvVars can turn an allowed binary into arbitrary code execution.
+var dangerousEnvVars = map[string]bool{
+	"LD_PRELOAD":            true,
+	"LD_LIBRARY_PATH":       true,
+	"LD_AUDIT":              true,
+	"DYLD_INSERT_LIBRARIES": true,
+	"DYLD_LIBRARY_PATH":     true,
+	"BASH_ENV":              true,
+	"ENV":                   true,
+	"IFS":                   true,
+	"SHELLOPTS":             true,
+	"BASHOPTS":              true,
+	"PYTHONPATH":            true,
+	"PYTHONSTARTUP":         true,
+	"PERL5OPT":              true,
+	"NODE_OPTIONS":          true,
+}
+
+// ValidateMavenArgs rejects Maven options that can load attacker-controlled
+// code or configuration from outside the build directory.
+func ValidateMavenArgs(args []string) error {
+	forbiddenPrefixes := []string{
+		"-dmaven.ext.class.path",
+		"-dmaven.repo.local",
+		"-dmaven.multimoduleprojectdirectory",
+		"--settings",
+		"-s",
+		"--global-settings",
+		"-gs",
+		"--file",
+		"-f",
+	}
+	for _, arg := range args {
+		lower := strings.ToLower(arg)
+		for _, p := range forbiddenPrefixes {
+			if lower == p || strings.HasPrefix(lower, p+"=") {
+				return fmt.Errorf("maven option %q is not allowed", arg)
+			}
+		}
+		if strings.Contains(lower, "exec-maven-plugin") || strings.HasPrefix(lower, "exec:") {
+			return fmt.Errorf("maven goal %q is not allowed", arg)
+		}
+	}
+	return nil
+}
+
+var shellBinaries = map[string]bool{
+	"sh": true, "bash": true, "dash": true, "ash": true, "ksh": true,
+	"zsh": true, "fish": true, "busybox": true,
+}
 
 // CommandGuard validates shell commands against allow/block lists.
 //
@@ -72,22 +124,61 @@ func (g *CommandGuard) Validate(command string) error {
 func (g *CommandGuard) validateSimple(part string) error {
 	effective := strings.TrimSpace(part)
 
-	// Strip leading environment assignments (FOO=bar cmd ...).
+	// Strip leading environment assignments (FOO=bar cmd ...), but refuse
+	// variables that can inject code into an otherwise allowed binary.
 	for {
 		fields := strings.Fields(effective)
 		if len(fields) == 0 {
 			return nil // e.g. trailing assignments only; nothing executed
 		}
 		if isEnvAssignment(fields[0]) {
+			name := fields[0][:strings.Index(fields[0], "=")]
+			if dangerousEnvVars[strings.ToUpper(name)] {
+				return fmt.Errorf("environment variable %s is not allowed", name)
+			}
 			effective = strings.TrimSpace(strings.TrimPrefix(effective, fields[0]))
 			continue
 		}
 		break
 	}
 
-	// Strip "sudo " prefix for allow-list matching.
+	// Strip sudo and its options (e.g. "sudo -u root", "sudo -E") for
+	// allow-list matching; the wrapped command is still validated.
 	if strings.HasPrefix(effective, "sudo ") {
-		effective = strings.TrimSpace(effective[len("sudo "):])
+		fields := strings.Fields(effective)
+		i := 1
+		for i < len(fields) && strings.HasPrefix(fields[i], "-") {
+			// Options that take a separate argument.
+			if fields[i] == "-u" || fields[i] == "-g" || fields[i] == "-p" || fields[i] == "-C" {
+				i += 2
+				continue
+			}
+			i++
+		}
+		if i < len(fields) {
+			effective = strings.Join(fields[i:], " ")
+		} else {
+			return fmt.Errorf("sudo without a command is not allowed")
+		}
+	}
+
+	// `env VAR=x cmd` can inject the same dangerous variables; unwrap it.
+	if fields := strings.Fields(effective); len(fields) > 0 && filepath.Base(fields[0]) == "env" {
+		i := 1
+		for i < len(fields) && strings.HasPrefix(fields[i], "-") {
+			i++
+		}
+		for i < len(fields) && isEnvAssignment(fields[i]) {
+			name := fields[i][:strings.Index(fields[i], "=")]
+			if dangerousEnvVars[strings.ToUpper(name)] {
+				return fmt.Errorf("environment variable %s is not allowed", name)
+			}
+			i++
+		}
+		if i >= len(fields) {
+			return fmt.Errorf("env without a command is not allowed")
+		}
+		effective = strings.Join(fields[i:], " ")
 	}
 
 	// sh/bash may only run script files, never inline command strings.
@@ -165,16 +256,21 @@ func checkShellInvocation(effective string) error {
 	if len(fields) == 0 {
 		return nil
 	}
-	cmd := fields[0]
-	if cmd != "sh" && cmd != "bash" {
+	cmd := filepath.Base(fields[0])
+	if !shellBinaries[cmd] {
 		return nil
 	}
 	for _, arg := range fields[1:] {
 		if arg == "-c" || arg == "-s" || arg == "--" {
 			return fmt.Errorf("%s with %q (inline command) is not allowed; run script files instead", cmd, arg)
 		}
-		if strings.HasPrefix(arg, "-c") || strings.HasPrefix(arg, "-s") {
-			return fmt.Errorf("%s with option %q is not allowed; run script files instead", cmd, arg)
+		if strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") {
+			// Clustered short flags such as -ec or -xc still enable -c.
+			for _, ch := range arg[1:] {
+				if ch == 'c' || ch == 's' {
+					return fmt.Errorf("%s with option %q is not allowed; run script files instead", cmd, arg)
+				}
+			}
 		}
 	}
 	return nil

@@ -122,3 +122,40 @@ func TestTokenServiceLifecycleAndVerification(t *testing.T) {
 		t.Fatalf("expected ErrTokenNotFound after delete, got %v", err)
 	}
 }
+
+func TestTokenServiceRotateGraceWindow(t *testing.T) {
+	db, err := database.Init(config.DatabaseSection{Driver: "sqlite", DSN: ":memory:"})
+	if err != nil {
+		t.Fatalf("init db: %v", err)
+	}
+	svc := NewTokenService(db, limiter.NewMemoryLimiter())
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	svc.nowFunc = func() time.Time { return now }
+
+	created, err := svc.Create(CreateTokenRequest{Name: "rotate"}, 1)
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	rotated, err := svc.Rotate(created.Token.ID, 24*time.Hour)
+	if err != nil {
+		t.Fatalf("rotate: %v", err)
+	}
+	if rotated.PlaintextToken == created.PlaintextToken {
+		t.Fatal("rotate returned the same secret")
+	}
+	if _, err := svc.VerifyToken(rotated.PlaintextToken); err != nil {
+		t.Fatalf("new secret rejected: %v", err)
+	}
+	if _, err := svc.VerifyToken(created.PlaintextToken); err != nil {
+		t.Fatalf("old secret should work during grace window: %v", err)
+	}
+
+	now = now.Add(25 * time.Hour)
+	svc.nowFunc = func() time.Time { return now }
+	if _, err := svc.VerifyToken(created.PlaintextToken); !errors.Is(err, ErrTokenInvalid) {
+		t.Fatalf("old secret should be rejected after grace window, got %v", err)
+	}
+	if _, err := svc.VerifyToken(rotated.PlaintextToken); err != nil {
+		t.Fatalf("new secret should remain valid: %v", err)
+	}
+}

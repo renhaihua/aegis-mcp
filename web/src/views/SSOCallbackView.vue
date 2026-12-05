@@ -22,10 +22,9 @@
 
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { useRouter } from 'vue-router'
 import { apiFetch, setSession, setTokens, type AuthUser } from '../api/client'
 
-const route = useRoute()
 const router = useRouter()
 const loading = ref(true)
 const errorMsg = ref('')
@@ -35,8 +34,17 @@ function goLogin() {
 }
 
 onMounted(async () => {
-  const access = typeof route.query.access_token === 'string' ? route.query.access_token : ''
-  const refresh = typeof route.query.refresh_token === 'string' ? route.query.refresh_token : ''
+  let access = ''
+  let refresh = ''
+  try {
+    const handoff = await apiFetch<{ access_token: string; refresh_token: string }>('/api/auth/sso/token')
+    access = handoff.access_token
+    refresh = handoff.refresh_token
+  } catch {
+    loading.value = false
+    errorMsg.value = '缺少单点登录令牌，请返回登录页重试'
+    return
+  }
   if (!access) {
     loading.value = false
     errorMsg.value = '缺少单点登录令牌，请返回登录页重试'

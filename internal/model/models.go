@@ -4,17 +4,20 @@ import "time"
 
 // User represents a platform operator / administrator account.
 type User struct {
-	ID            uint      `gorm:"primaryKey" json:"id"`
-	Username      string    `gorm:"size:64;uniqueIndex;not null" json:"username"`
-	PasswordHash  string    `gorm:"size:255;not null" json:"-"`
-	RoleID        uint      `gorm:"index;not null" json:"role_id"`
-	Role          Role      `gorm:"foreignKey:RoleID" json:"role,omitempty"`
-	MustChangePwd bool      `gorm:"default:true" json:"must_change_pwd"`
-	Enabled       bool      `gorm:"default:true" json:"enabled"`
-	SSOProvider   string    `gorm:"size:32;index:idx_user_sso_identity;default:''" json:"sso_provider,omitempty"`
-	SSOSubject    string    `gorm:"size:255;index:idx_user_sso_identity;default:''" json:"sso_subject,omitempty"`
-	CreatedAt     time.Time `json:"created_at"`
-	UpdatedAt     time.Time `json:"updated_at"`
+	ID            uint   `gorm:"primaryKey" json:"id"`
+	Username      string `gorm:"size:64;uniqueIndex;not null" json:"username"`
+	PasswordHash  string `gorm:"size:255;not null" json:"-"`
+	RoleID        uint   `gorm:"index;not null" json:"role_id"`
+	Role          Role   `gorm:"foreignKey:RoleID" json:"role,omitempty"`
+	MustChangePwd bool   `gorm:"default:true" json:"must_change_pwd"`
+	Enabled       bool   `gorm:"default:true" json:"enabled"`
+	// TokenVersion is embedded in access tokens; bumping it invalidates every
+	// previously issued token for this user (password change / disable).
+	TokenVersion int       `gorm:"not null;default:0" json:"-"`
+	SSOProvider  string    `gorm:"size:32;index:idx_user_sso_identity;default:''" json:"sso_provider,omitempty"`
+	SSOSubject   string    `gorm:"size:255;index:idx_user_sso_identity;default:''" json:"sso_subject,omitempty"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
 }
 
 // Role defines route-level RBAC permissions (admin / operator / developer / auditor).
@@ -66,21 +69,25 @@ type UpstreamMCPTool struct {
 
 // AgentToken represents a scoped MCP credential issued to an AI Coding Agent.
 type AgentToken struct {
-	ID              uint       `gorm:"primaryKey" json:"id"`
-	Name            string     `gorm:"size:128;not null" json:"name"`
-	TokenHash       string     `gorm:"size:128;uniqueIndex;not null" json:"-"`
-	TokenPrefix     string     `gorm:"size:16;not null" json:"token_prefix"`
-	ScopesJSON      string     `gorm:"type:text;not null" json:"scopes_json"` // JSON array of allowed tools/patterns
-	AllowedEnvsJSON string     `gorm:"type:text" json:"allowed_envs_json"`    // Optional env restriction
-	RateLimitPerMin int        `gorm:"default:0" json:"rate_limit_per_min"`   // 0 = unlimited
-	DailyBudget     int        `gorm:"default:0" json:"daily_budget"`         // 0 = unlimited
-	MaxNodes        int        `gorm:"default:0" json:"max_nodes"`            // >MaxNodes degrades to approval
-	Enabled         bool       `gorm:"default:true" json:"enabled"`
-	ExpiresAt       *time.Time `json:"expires_at"`
-	LastUsedAt      *time.Time `json:"last_used_at"`
-	CreatedBy       uint       `json:"created_by"`
-	CreatedAt       time.Time  `json:"created_at"`
-	UpdatedAt       time.Time  `json:"updated_at"`
+	ID        uint   `gorm:"primaryKey" json:"id"`
+	Name      string `gorm:"size:128;not null" json:"name"`
+	TokenHash string `gorm:"size:128;uniqueIndex;not null" json:"-"`
+	// PreviousTokenHash supports zero-downtime rotation: the old secret keeps
+	// working until PreviousExpiresAt, then is rejected.
+	PreviousTokenHash string     `gorm:"size:128;index" json:"-"`
+	PreviousExpiresAt *time.Time `json:"previous_expires_at"`
+	TokenPrefix       string     `gorm:"size:16;not null" json:"token_prefix"`
+	ScopesJSON        string     `gorm:"type:text;not null" json:"scopes_json"` // JSON array of allowed tools/patterns
+	AllowedEnvsJSON   string     `gorm:"type:text" json:"allowed_envs_json"`    // Optional env restriction
+	RateLimitPerMin   int        `gorm:"default:0" json:"rate_limit_per_min"`   // 0 = unlimited
+	DailyBudget       int        `gorm:"default:0" json:"daily_budget"`         // 0 = unlimited
+	MaxNodes          int        `gorm:"default:0" json:"max_nodes"`            // >MaxNodes degrades to approval
+	Enabled           bool       `gorm:"default:true" json:"enabled"`
+	ExpiresAt         *time.Time `json:"expires_at"`
+	LastUsedAt        *time.Time `json:"last_used_at"`
+	CreatedBy         uint       `json:"created_by"`
+	CreatedAt         time.Time  `json:"created_at"`
+	UpdatedAt         time.Time  `json:"updated_at"`
 }
 
 // ApprovalPolicy defines a Policy-as-Code rule evaluated before executing MCP tools.
@@ -103,33 +110,36 @@ type ApprovalPolicy struct {
 
 // ApprovalRequest records every governed action (manual approval or auto-approved replay).
 type ApprovalRequest struct {
-	ID             uint       `gorm:"primaryKey" json:"id"`
-	TraceID        string     `gorm:"size:64;index;not null" json:"trace_id"`
-	ActorType      string     `gorm:"size:32;not null" json:"actor_type"` // agent | user | system
-	ActorID        uint       `json:"actor_id"`
-	ActorName      string     `gorm:"size:128" json:"actor_name"`
-	Provider       string     `gorm:"size:64;not null" json:"provider"`
-	Environment    string     `gorm:"size:32" json:"environment"`
-	ToolName       string     `gorm:"size:192;index;not null" json:"tool_name"`
-	ArgumentsJSON  string     `gorm:"type:text" json:"arguments_json"`
-	Status         string     `gorm:"size:32;index;not null" json:"status"` // pending | approved | rejected | expired | auto_approved
-	DecisionSource string     `gorm:"size:32" json:"decision_source"`       // manual | policy | im_card
-	PolicyID       uint       `json:"policy_id"`
-	PolicySnapshot string     `gorm:"type:text" json:"policy_snapshot"`
-	IMMessageID    string     `gorm:"size:128" json:"im_message_id"`
-	ReviewedBy     uint       `json:"reviewed_by"`
-	ReviewNote     string     `gorm:"type:text" json:"review_note"`
-	ResultNote     string     `gorm:"type:text" json:"result_note"`
-	ExpiresAt      *time.Time `gorm:"index" json:"expires_at"`
-	CreatedAt      time.Time  `json:"created_at"`
-	UpdatedAt      time.Time  `json:"updated_at"`
+	ID             uint   `gorm:"primaryKey" json:"id"`
+	TraceID        string `gorm:"size:64;index;not null" json:"trace_id"`
+	ActorType      string `gorm:"size:32;not null" json:"actor_type"` // agent | user | system
+	ActorID        uint   `json:"actor_id"`
+	ActorName      string `gorm:"size:128" json:"actor_name"`
+	Provider       string `gorm:"size:64;not null" json:"provider"`
+	Environment    string `gorm:"size:32" json:"environment"`
+	ToolName       string `gorm:"size:192;index;not null" json:"tool_name"`
+	ArgumentsJSON  string `gorm:"type:text" json:"arguments_json"`
+	Status         string `gorm:"size:32;index;index:idx_approval_status_exp,priority:1;not null" json:"status"` // pending | executing | approved | rejected | expired | execution_failed | auto_approved
+	DecisionSource string `gorm:"size:32" json:"decision_source"`                                                // manual | policy | im_card
+	PolicyID       uint   `json:"policy_id"`
+	PolicySnapshot string `gorm:"type:text" json:"policy_snapshot"`
+	// IMMessageID stores per-channel message ids as a JSON object
+	// ({"feishu":"om_x",...}) so a resolved approval can update the original
+	// card in place instead of sending a detached follow-up.
+	IMMessageID string     `gorm:"size:512" json:"im_message_id"`
+	ReviewedBy  uint       `json:"reviewed_by"`
+	ReviewNote  string     `gorm:"type:text" json:"review_note"`
+	ResultNote  string     `gorm:"type:text" json:"result_note"`
+	ExpiresAt   *time.Time `gorm:"index;index:idx_approval_status_exp,priority:2" json:"expires_at"`
+	CreatedAt   time.Time  `json:"created_at"`
+	UpdatedAt   time.Time  `json:"updated_at"`
 }
 
 // AuditLog stores full-trace gateway, upstream MCP, REST, and agent call records.
 type AuditLog struct {
 	ID           uint      `gorm:"primaryKey" json:"id"`
 	TraceID      string    `gorm:"size:64;index;not null" json:"trace_id"`
-	Kind         string    `gorm:"size:32;index;not null" json:"kind"` // mcp_tool | upstream_mcp | rest | agent_call
+	Kind         string    `gorm:"size:32;index;index:idx_audit_kind_created,priority:1;not null" json:"kind"` // mcp_tool | upstream_mcp | rest | agent_call
 	ActorType    string    `gorm:"size:32;index" json:"actor_type"`
 	ActorID      uint      `json:"actor_id"`
 	ActorName    string    `gorm:"size:128" json:"actor_name"`
@@ -142,7 +152,7 @@ type AuditLog struct {
 	RequestJSON  string    `gorm:"type:text" json:"request_json"`
 	ResponseJSON string    `gorm:"type:text" json:"response_json"`
 	ErrorMessage string    `gorm:"type:text" json:"error_message"`
-	CreatedAt    time.Time `gorm:"index" json:"created_at"`
+	CreatedAt    time.Time `gorm:"index;index:idx_audit_kind_created,priority:2" json:"created_at"`
 }
 
 // Node represents a managed host running aegis-agent (Built-in Ops Runtime).
@@ -229,14 +239,20 @@ type DeployHistoryNode struct {
 
 // ArtifactVersion tracks archived build artifacts for SHA256-verified rollback.
 type ArtifactVersion struct {
-	ID          uint      `gorm:"primaryKey" json:"id"`
-	PipelineID  uint      `gorm:"index;not null" json:"pipeline_id"`
-	HistoryID   uint      `gorm:"index;not null" json:"history_id"`
-	CommitSHA   string    `gorm:"size:64" json:"commit_sha"`
-	SHA256      string    `gorm:"size:64;not null" json:"sha256"`
-	SizeBytes   int64     `json:"size_bytes"`
-	ArchivePath string    `gorm:"size:512;not null" json:"archive_path"`
-	CreatedAt   time.Time `json:"created_at"`
+	ID         uint   `gorm:"primaryKey" json:"id"`
+	PipelineID uint   `gorm:"index;not null" json:"pipeline_id"`
+	HistoryID  uint   `gorm:"index;not null" json:"history_id"`
+	CommitSHA  string `gorm:"size:64" json:"commit_sha"`
+	SHA256     string `gorm:"size:64;not null" json:"sha256"`
+	SizeBytes  int64  `json:"size_bytes"`
+	// ArtifactName is the original artifact file name (e.g. app.jar). It is
+	// needed to place the artifact when deploy_path points at a directory.
+	ArtifactName string `gorm:"size:255" json:"artifact_name"`
+	ArchivePath  string `gorm:"size:512;not null" json:"archive_path"`
+	// Verified is set only after the artifact passed the full deploy and health
+	// gate. Auto-rollback must never target an unverified build.
+	Verified  bool      `gorm:"not null;default:false;index" json:"verified"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 // AllCoreModels returns the strict set of models managed by AegisMCP.

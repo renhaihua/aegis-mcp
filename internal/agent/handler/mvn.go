@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -71,7 +73,15 @@ func (h *MvnHandler) HandleMvnBuild(w http.ResponseWriter, r *http.Request) {
 		args = append(args, g)
 	}
 	if req.Profile != "" {
+		if strings.HasPrefix(req.Profile, "-") {
+			writeError(w, http.StatusBadRequest, "invalid profile name: %s", req.Profile)
+			return
+		}
 		args = append(args, "-P", req.Profile)
+	}
+	if err := security.ValidateMavenArgs(args); err != nil {
+		writeError(w, http.StatusForbidden, "maven arguments rejected: %v", err)
+		return
 	}
 
 	log.Printf("[mvn] building in %s: mvn %s", req.PomPath, strings.Join(args, " "))
@@ -79,13 +89,15 @@ func (h *MvnHandler) HandleMvnBuild(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(timeout)*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, "mvn", args...)
+	cmd := exec.Command("mvn", args...)
 	cmd.Dir = req.PomPath
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
-	runErr := cmd.Run()
+	// Process-group aware wait: a timed-out Maven build must not leave the
+	// forked JVM running or keep the response blocked on inherited pipes.
+	runErr := security.RunWithTimeout(ctx, cmd, time.Duration(timeout)*time.Second)
 
 	stdoutStr := stdout.String()
 	stderrStr := stderr.String()
@@ -102,7 +114,7 @@ func (h *MvnHandler) HandleMvnBuild(w http.ResponseWriter, r *http.Request) {
 
 	exitCode := 0
 	if runErr != nil {
-		if ctx.Err() == context.DeadlineExceeded {
+		if errors.Is(runErr, os.ErrDeadlineExceeded) || ctx.Err() == context.DeadlineExceeded {
 			log.Printf("[mvn] build timed out after %ds", timeout)
 		} else {
 			if exitErr, ok := runErr.(*exec.ExitError); ok {

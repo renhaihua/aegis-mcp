@@ -15,7 +15,7 @@ import (
 
 func TestGatewayPipelineGuards(t *testing.T) {
 	gw := New(limiter.NewMemoryLimiter(), nil)
-	gw.RegisterProvider(NewBuiltinOpsProvider())
+	gw.RegisterProvider(newBuiltinOpsStub())
 
 	// 1. Production environment for agent must require approval (never bypassable).
 	res := gw.Invoke(context.Background(), CallRequest{
@@ -82,7 +82,7 @@ func TestGatewayPipelineGuards(t *testing.T) {
 
 func TestGatewayScopeAndEnvChecks(t *testing.T) {
 	gw := New(limiter.NewMemoryLimiter(), nil)
-	gw.RegisterProvider(NewBuiltinOpsProvider())
+	gw.RegisterProvider(newBuiltinOpsStub())
 
 	// Empty scopes MUST deny (fail-closed).
 	res := gw.Invoke(context.Background(), CallRequest{
@@ -218,13 +218,13 @@ func TestMCPAuthMiddlewareAndIPLockout(t *testing.T) {
 		t.Fatalf("expected 200 with valid Bearer, got %d", rec.Code)
 	}
 
-	// 2. Valid ?token= query param succeeds.
+	// 2. ?token= query param is rejected (tokens must not appear in URLs).
 	req = httptest.NewRequest(http.MethodGet, "/sse?token=aegis_secret_valid", nil)
 	req.RemoteAddr = "10.0.0.1:5001"
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200 with valid ?token=, got %d", rec.Code)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for ?token=, got %d", rec.Code)
 	}
 
 	// 3. 5 consecutive failures from 10.0.0.2 lock the IP for 15 minutes.
@@ -287,7 +287,7 @@ func (s *stubPolicyEvaluator) Evaluate(_ context.Context, _ PolicyEvalRequest) (
 
 func TestGatewayPolicyEvaluatorIntegration(t *testing.T) {
 	gw := New(limiter.NewMemoryLimiter(), nil)
-	gw.RegisterProvider(NewBuiltinOpsProvider())
+	gw.RegisterProvider(newBuiltinOpsStub())
 
 	baseReq := CallRequest{
 		ActorType:   "agent",

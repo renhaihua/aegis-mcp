@@ -135,6 +135,53 @@ func TestCommandGuardEnvAssignments(t *testing.T) {
 	}
 }
 
+func TestCommandGuardRejectsCodeInjectionEnvAndShells(t *testing.T) {
+	g := NewCommandGuard(nil, nil)
+	denied := []string{
+		"LD_PRELOAD=/tmp/evil.so ls",
+		"ld_preload=/tmp/evil.so ls",
+		"DYLD_INSERT_LIBRARIES=/tmp/evil.dylib ls",
+		"BASH_ENV=/tmp/evil.sh bash script.sh",
+		"IFS=, ls",
+		"/bin/sh -c id",
+		"/usr/bin/bash -c id",
+		"/bin/dash -c id",
+		"sh -ec id",
+		"sudo -u root sh -c id",
+		"sudo -E env LD_PRELOAD=/tmp/x.so ls",
+	}
+	for _, cmd := range denied {
+		if err := g.Validate(cmd); err == nil {
+			t.Errorf("expected DENY for %q", cmd)
+		}
+	}
+	// Plain sudo with a harmless command remains allowed.
+	if err := g.Validate("sudo -u app systemctl restart app"); err != nil {
+		t.Errorf("sudo -u app systemctl must be allowed: %v", err)
+	}
+}
+
+func TestValidateMavenArgs(t *testing.T) {
+	allowed := [][]string{{"clean", "package", "-DskipTests"}, {"package", "-P", "prod"}}
+	for _, args := range allowed {
+		if err := ValidateMavenArgs(args); err != nil {
+			t.Errorf("expected ALLOW for %v: %v", args, err)
+		}
+	}
+	denied := [][]string{
+		{"-Dmaven.ext.class.path=/tmp/evil.jar", "package"},
+		{"--settings=/tmp/settings.xml", "package"},
+		{"-f", "/tmp/pom.xml", "package"},
+		{"org.codehaus.mojo:exec-maven-plugin:exec"},
+		{"exec:exec"},
+	}
+	for _, args := range denied {
+		if err := ValidateMavenArgs(args); err == nil {
+			t.Errorf("expected DENY for %v", args)
+		}
+	}
+}
+
 func TestSplitCommandEdgeCases(t *testing.T) {
 	// unbalanced single quotes
 	if _, err := splitCommand("ls '/opt"); err == nil {
@@ -290,6 +337,19 @@ func TestPathGuardSymlinkEscape(t *testing.T) {
 	// Legit path inside allowed dir (not yet existing) stays allowed.
 	if err := g.Validate(filepath.Join(allowedDir, "new", "file.jar")); err != nil {
 		t.Errorf("new file inside allowed dir must be permitted: %v", err)
+	}
+
+	// Dangling symlink inside the allowed dir must be rejected: a later write
+	// could create the target outside the whitelist.
+	dangling := filepath.Join(allowedDir, "dangling")
+	if err := os.Symlink(filepath.Join(secretDir, "not-yet-created"), dangling); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Validate(dangling); err == nil {
+		t.Error("dangling symlink must be denied")
+	}
+	if err := g.Validate(filepath.Join(dangling, "child")); err == nil {
+		t.Error("path through dangling symlink must be denied")
 	}
 
 	// Allowed prefix itself is a symlink to the real dir.

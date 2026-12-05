@@ -22,7 +22,7 @@ import (
 func TestClientEndToEndWithTraceAndAudit(t *testing.T) {
 	dir := t.TempDir()
 	ag, err := agent.New(&config.AgentConfig{
-		Agent: config.AgentSection{Port: 9100, Token: "tok-e2e"},
+		Agent: config.AgentSection{Port: 9100, Token: "tok-e2e-0123456789abcdef0123456789"},
 		Security: config.SecuritySection{
 			AllowedPaths:    []string{dir},
 			AllowedCommands: []string{"echo"},
@@ -49,7 +49,7 @@ func TestClientEndToEndWithTraceAndAudit(t *testing.T) {
 		Name:  "test-node",
 		Host:  u.Hostname(),
 		Port:  port,
-		Token: "tok-e2e",
+		Token: "tok-e2e-0123456789abcdef0123456789",
 	}
 
 	var mu sync.Mutex

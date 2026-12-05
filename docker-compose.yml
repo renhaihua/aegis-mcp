@@ -24,6 +24,11 @@ services:
     environment:
       - GIN_MODE=release
       - TZ=Asia/Shanghai
+      # 【必填】外部主密钥：加密数据库中的 JWT Secret / 节点 Token / 上游凭据。
+      # 未设置时服务会用临时密钥启动，重启后已加密数据无法解密（会打印安全警告）。
+      # 生成方式：openssl rand -hex 32
+      # 建议写入同目录 .env 文件后由 compose 自动加载。
+      - AEGIS_MASTER_KEY=${AEGIS_MASTER_KEY:?set AEGIS_MASTER_KEY in .env (openssl rand -hex 32)}
     volumes:
       # SQLite 数据库与构建产物持久化
       - aegis-data:/var/lib/aegis
@@ -55,6 +60,9 @@ services:
       - "9100:9100"                    # 节点执行器 REST 端口
     environment:
       - TZ=Asia/Shanghai
+      # 节点鉴权令牌，必须与 Server 端登记的一致，且 >= 32 字节；
+      # 未设置或使用占位值会导致 agent 拒绝启动。
+      - AEGIS_AGENT_TOKEN=${AEGIS_AGENT_TOKEN:?set AEGIS_AGENT_TOKEN in .env (openssl rand -hex 32)}
     volumes:
       - aegis-agent-data:/var/lib/aegis
       - ./deploy/aegis-agent.yaml:/etc/aegis/aegis-agent.yaml:ro

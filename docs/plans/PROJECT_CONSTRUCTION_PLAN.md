@@ -3,8 +3,8 @@
 - **文档分类**：计划类（`docs/plans/`）
 - **关联需求基线**：[PRODUCT_VISION_AND_PRD.md](../requirements/PRODUCT_VISION_AND_PRD.md)
 - **项目规范基线**：[AGENTS.md](../../AGENTS.md)
-- **文档版本**：v1.1
-- **制定日期**：2026-11-26（更新：2026-11-27）
+- **文档版本**：v1.2
+- **制定日期**：2026-11-26（更新：2026-12-05）
 
 ---
 
@@ -17,14 +17,14 @@
 | 模块 / 层级 | 代码位置 | 状态 | 完成度 | 已落地能力 | 当前核心缺口 |
 |---|---|---:|---:|---|---|
 | **工程规范与构建** | `AGENTS.md`、`Makefile`、`deploy/`、`Dockerfile`、`docker-compose.yml` | ✅ 已完成 | 100% | 双端配置模板、交叉编译、离线部署包脚本（amd64/arm64）、Docker 编排与快速上手/Agent 接入指南 | — |
-| **安全守卫底座** | `internal/security/` | ✅ 已完成 | 100% | `PathGuard`、`CommandGuard`、`SQLGuard`、`AES-256-GCM` 凭据加密，全量挂接于 Agent、OpsProvider 与 UpstreamService | — |
+| **安全守卫底座** | `internal/security/` | ✅ 已完成 | 100% | `PathGuard`（含悬空/循环软链 fail-closed）、`CommandGuard`（拒绝 shell 元字符、危险环境变量、`sh -c`、sudo/env 解包）、`SQLGuard`（禁可执行注释）、`ParseShellArgv` 无 shell 执行、进程组超时强杀、出站 SSRF 校验（DNS 重绑定防护）、HKDF 域隔离主密钥与 `enc:v1:` 静态加密，全量挂接于 Agent、OpsProvider 与 UpstreamService | — |
 | **数据层与核心模型** | `internal/database/`、`internal/model/` | ✅ 已完成 | 100% | 纯 Go SQLite（`WAL` + `busy_timeout=5000` + `foreign_keys=ON`）及 PostgreSQL 支持；15 张核心表（含 `DeployHistoryNode`）与幂等启动种子 | — |
 | **异步审计与限流** | `internal/audit/`、`internal/limiter/` | ✅ 已完成 | 100% | `TraceID`、`AsyncWriter[T]`、`AuditService` 查询/回放/保留清理；`MemoryLimiter` 与 `RedisLimiter`（滑动窗口+日预算） | — |
-| **统一 MCP 网关** | `internal/gateway/`、`internal/server/ops_provider.go` | ✅ 已完成 | 100% | Streamable HTTP `/mcp` + SSE `/sse` `/message`；Token SHA-256 鉴权与 IP 锁定、Scope/Env 校验、熔断、Policy-as-Code 引擎、审批挂起与恢复、`UpstreamMCPProxy`、`OutputSanitizer` 热更新、`BuiltinOpsProvider` 15 工具 + 核心工具 | — |
+| **统一 MCP 网关** | `internal/gateway/`、`internal/server/ops_provider.go` | ✅ 已完成 | 100% | Streamable HTTP `/mcp` + SSE `/sse` `/message`；Token SHA-256 鉴权与 IP 锁定（仅 Bearer Header，禁用 `?token=`）、服务端权威上下文解析（环境/节点数不可由客户端伪造）、Scope/Env 校验、熔断、Policy-as-Code 引擎、审批 CAS 状态机与崩溃恢复、`UpstreamMCPProxy`（SSE 多帧 + 会话复用 + isError 透传）、`OutputSanitizer` 热更新、`OpsProvider` 14 工具 + 核心工具（`aegis_core`） | — |
 | **节点执行器 Agent** | `internal/agent/`、`cmd/agent/main.go` | ✅ 已完成 | 100% | Bearer Token 鉴权 + 全部执行 handler（`exec`/`upload`/`chunk`/`assemble`/`file`/`dir`/`log/search`/`log/tail-errors`/`git`/`mvn`/`healthcheck`/`artifact`/`config` 热切换） | — |
 | **IM 交互审批与 SSO** | `internal/im/`、`internal/sso/` | ✅ 已完成 | 100% | 钉钉/飞书/企微审批卡片异步推送（3 次重试）、测试推送、回调验签与审批人身份映射；OIDC/飞书/钉钉 SSO 单点登录 | — |
-| **Server 业务与 API** | `internal/server/api/`、`internal/server/service/`、`internal/auth/` | ✅ 已完成 | 100% | JWT + RBAC 中间件、7 模块完整 REST API、Metrics/DORA 统计与 CSV 导出、AgentClient 全链路审计 | — |
-| **Web 控制台** | `web/src/` | ✅ 已完成 | 100% | Vue 3 + TS + Tailwind + Naive UI 暗色/浅色双主题；登录/首次改密/SSO 回调及完整 7 菜单业务页面（含 AI 自治看板、一屏回放、脱敏规则热管理、IM 测试推送） | — |
+| **Server 业务与 API** | `internal/server/api/`、`internal/server/service/`、`internal/auth/` | ✅ 已完成 | 100% | JWT（`token_version` 吊销）+ RBAC 中间件、登录失败限流、7 模块完整 REST API（DTO 绑定防批量赋值、统一分页上限、CSV 公式注入转义）、Metrics/DORA 统计与 CSV 导出、AgentClient 全链路审计与 Token 轮换宽限期 | — |
+| **Web 控制台** | `web/src/` | ✅ 已完成 | 100% | Vue 3 + TS + Tailwind + Naive UI 暗色/浅色双主题；登录/首次改密/SSO 回调（令牌经 HttpOnly Cookie 中转，URL 不含 JWT）及完整 7 菜单业务页面（含 AI 自治看板、一屏回放、脱敏规则热管理、IM 测试推送、RBAC 菜单隐藏、404 页、编辑/删除二次确认、审计 CSV 导出） | — |
 
 ### 1.2 当前基线与剩余非代码项
 

@@ -13,9 +13,10 @@ import (
 	"aegis-mcp/internal/agent/handler"
 	"aegis-mcp/internal/config"
 	"aegis-mcp/internal/security"
+	"aegis-mcp/internal/version"
 )
 
-const agentVersion = "0.2.0"
+var agentVersion = version.Version
 
 // Agent is the lightweight node runtime deployed on managed hosts.
 // It enforces local PathGuard and CommandGuard independently of the central gateway
@@ -36,6 +37,16 @@ type Agent struct {
 func New(cfg *config.AgentConfig, configPath string) (*Agent, error) {
 	if cfg == nil || strings.TrimSpace(cfg.Agent.Token) == "" {
 		return nil, fmt.Errorf("agent.token is required")
+	}
+	token := strings.TrimSpace(cfg.Agent.Token)
+	if token == "change-me-strong-agent-token" || token == "REPLACE_WITH_STRONG_RANDOM_TOKEN" {
+		return nil, fmt.Errorf("agent.token still uses the shipped placeholder; set a unique random token")
+	}
+	if len(token) < 32 {
+		return nil, fmt.Errorf("agent.token must be at least 32 characters")
+	}
+	if (cfg.Agent.TLSCertFile == "") != (cfg.Agent.TLSKeyFile == "") {
+		return nil, fmt.Errorf("agent.tls_cert_file and agent.tls_key_file must be set together")
 	}
 	statePath := AgentStatePath(configPath)
 	state, err := LoadAgentState(statePath)

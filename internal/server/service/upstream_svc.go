@@ -57,14 +57,28 @@ func (s *UpstreamService) List() ([]UpstreamServerView, error) {
 	if err := s.db.Order("id DESC").Find(&rows).Error; err != nil {
 		return nil, err
 	}
+	// One grouped count instead of a COUNT query per server (avoids N+1).
+	type toolCount struct {
+		ServerID uint
+		Total    int64
+	}
+	var counts []toolCount
+	if err := s.db.Model(&model.UpstreamMCPTool{}).
+		Select("server_id, COUNT(*) AS total").
+		Group("server_id").
+		Scan(&counts).Error; err != nil {
+		return nil, err
+	}
+	countByServer := make(map[uint]int64, len(counts))
+	for _, c := range counts {
+		countByServer[c.ServerID] = c.Total
+	}
 	out := make([]UpstreamServerView, 0, len(rows))
 	for _, r := range rows {
-		var count int64
-		s.db.Model(&model.UpstreamMCPTool{}).Where("server_id = ?", r.ID).Count(&count)
 		out = append(out, UpstreamServerView{
 			UpstreamMCPServer: r,
 			HasHeaders:        strings.TrimSpace(r.HeadersJSON) != "",
-			ToolCount:         int(count),
+			ToolCount:         int(countByServer[r.ID]),
 		})
 	}
 	return out, nil
@@ -75,6 +89,9 @@ func (s *UpstreamService) Create(req CreateUpstreamRequest) (*UpstreamServerView
 	endpoint := strings.TrimSpace(req.Endpoint)
 	if name == "" || endpoint == "" {
 		return nil, errors.New("name and endpoint are required")
+	}
+	if err := security.ValidateOutboundURL(endpoint, security.DefaultOutboundPolicy()); err != nil {
+		return nil, err
 	}
 	transport := strings.TrimSpace(req.Transport)
 	if transport == "" {
@@ -126,6 +143,9 @@ func (s *UpstreamService) Update(id uint, req CreateUpstreamRequest) (*UpstreamS
 		row.Transport = v
 	}
 	if v := strings.TrimSpace(req.Endpoint); v != "" {
+		if err := security.ValidateOutboundURL(v, security.DefaultOutboundPolicy()); err != nil {
+			return nil, err
+		}
 		row.Endpoint = v
 	}
 	if v := strings.TrimSpace(req.Environment); v != "" {
@@ -154,6 +174,10 @@ func (s *UpstreamService) Update(id uint, req CreateUpstreamRequest) (*UpstreamS
 }
 
 func (s *UpstreamService) Delete(id uint) error {
+	var srv model.UpstreamMCPServer
+	if err := s.db.First(&srv, id).Error; err == nil && s.gw != nil {
+		s.gw.UnregisterProvider(srv.Name)
+	}
 	s.db.Where("server_id = ?", id).Delete(&model.UpstreamMCPTool{})
 	res := s.db.Delete(&model.UpstreamMCPServer{}, id)
 	if res.Error != nil {
@@ -215,34 +239,43 @@ func (s *UpstreamService) SyncTools(ctx context.Context, id uint) ([]model.Upstr
 		prevByName[e.FullName] = e
 	}
 
-	s.db.Where("server_id = ?", srv.ID).Delete(&model.UpstreamMCPTool{})
+	// Replace the tool snapshot atomically: without a transaction a failed
+	// insert would leave the server with a partially synced tool list.
 	synced := make([]model.UpstreamMCPTool, 0, len(defs))
-	for _, d := range defs {
-		fullName := fmt.Sprintf("%s__%s", srv.Name, d.OriginalName)
-		enabled := true
-		highRisk := true
-		if prev, ok := prevByName[fullName]; ok {
-			enabled = prev.Enabled
-			highRisk = prev.HighRisk
+	txErr := s.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("server_id = ?", srv.ID).Delete(&model.UpstreamMCPTool{}).Error; err != nil {
+			return err
 		}
-		row := model.UpstreamMCPTool{
-			ServerID:    srv.ID,
-			FullName:    fullName,
-			Original:    d.OriginalName,
-			Description: d.Description,
-			SchemaJSON:  d.SchemaJSON,
-			HighRisk:    highRisk,
-			Enabled:     enabled,
-		}
-		if err := s.db.Create(&row).Error; err == nil {
+		for _, d := range defs {
+			fullName := fmt.Sprintf("%s__%s", srv.Name, d.OriginalName)
+			enabled := true
+			highRisk := true
+			if prev, ok := prevByName[fullName]; ok {
+				enabled = prev.Enabled
+				highRisk = prev.HighRisk
+			}
+			row := model.UpstreamMCPTool{
+				ServerID:    srv.ID,
+				FullName:    fullName,
+				Original:    d.OriginalName,
+				Description: d.Description,
+				SchemaJSON:  d.SchemaJSON,
+				HighRisk:    highRisk,
+				Enabled:     enabled,
+			}
+			if err := tx.Create(&row).Error; err != nil {
+				return err
+			}
 			synced = append(synced, row)
 		}
+		now := time.Now()
+		srv.Status = "online"
+		srv.LastSyncAt = &now
+		return tx.Save(&srv).Error
+	})
+	if txErr != nil {
+		return nil, txErr
 	}
-
-	now := time.Now()
-	srv.Status = "online"
-	srv.LastSyncAt = &now
-	_ = s.db.Save(&srv).Error
 
 	if s.gw != nil && srv.Enabled {
 		s.gw.RegisterProvider(gateway.NewUpstreamProxyProvider(srv, headers, synced))
@@ -279,7 +312,34 @@ func (s *UpstreamService) UpdateTool(toolID uint, enabled, highRisk *bool) (*mod
 	if err := s.db.Save(&t).Error; err != nil {
 		return nil, err
 	}
+	s.RefreshRegistration(t.ServerID)
 	return &t, nil
+}
+
+// RefreshRegistration re-reads a server and its tool switches from the DB and
+// replaces the provider's exposed MCP tools. Disabled servers are unregistered.
+func (s *UpstreamService) RefreshRegistration(serverID uint) {
+	if s.gw == nil {
+		return
+	}
+	var srv model.UpstreamMCPServer
+	if err := s.db.First(&srv, serverID).Error; err != nil {
+		return
+	}
+	if !srv.Enabled {
+		s.gw.UnregisterProvider(srv.Name)
+		return
+	}
+	headers, err := s.decryptHeaders(srv.HeadersJSON)
+	if err != nil {
+		s.gw.UnregisterProvider(srv.Name)
+		return
+	}
+	var tools []model.UpstreamMCPTool
+	if err := s.db.Where("server_id = ?", srv.ID).Find(&tools).Error; err != nil {
+		return
+	}
+	s.gw.RegisterProvider(gateway.NewUpstreamProxyProvider(srv, headers, tools))
 }
 
 // RegisterAllEnabled loads all enabled upstream servers and registers them on the Gateway at startup.
@@ -310,14 +370,22 @@ func (s *UpstreamService) encryptHeaders(headers map[string]string) (string, err
 	if err != nil {
 		return "", err
 	}
-	return security.EncryptAESGCM(s.encSecret, string(raw))
+	kr, err := security.DefaultKeyRing()
+	if err != nil {
+		return "", err
+	}
+	return kr.EncryptSecret(string(raw))
 }
 
 func (s *UpstreamService) decryptHeaders(enc string) (map[string]string, error) {
 	if strings.TrimSpace(enc) == "" {
 		return map[string]string{}, nil
 	}
-	plain, err := security.DecryptAESGCM(s.encSecret, enc)
+	kr, err := security.DefaultKeyRing()
+	if err != nil {
+		return nil, err
+	}
+	plain, err := kr.DecryptSecret(enc)
 	if err != nil {
 		return nil, err
 	}

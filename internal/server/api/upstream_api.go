@@ -38,6 +38,7 @@ func (h *UpstreamHandler) Create(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	h.svc.RefreshRegistration(item.ID)
 	c.JSON(http.StatusCreated, gin.H{"data": item})
 }
 
@@ -61,6 +62,7 @@ func (h *UpstreamHandler) Update(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	h.svc.RefreshRegistration(item.ID)
 	c.JSON(http.StatusOK, gin.H{"data": item})
 }
 
@@ -110,7 +112,11 @@ func (h *UpstreamHandler) Sync(c *gin.Context) {
 }
 
 func (h *UpstreamHandler) ListTools(c *gin.Context) {
-	id, _ := parseUintParam(c, "id")
+	id, err := parseUintParam(c, "id")
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid server id"})
+		return
+	}
 	items, err := h.svc.ListTools(id)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})

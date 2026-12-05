@@ -284,6 +284,17 @@
             <n-input v-model:value="simForm.command" placeholder="例如 ls -la /var/log 或 rm -rf /tmp/test" />
           </div>
 
+          <div>
+            <label class="block text-xs text-slate-300 mb-1">工具参数 JSON（可选，用于命中参数级策略）</label>
+            <n-input
+              v-model:value="simForm.arguments"
+              type="textarea"
+              :rows="3"
+              placeholder='例如 {"file_path": "/etc/passwd", "environment": "prod"}'
+            />
+            <div v-if="simArgsError" class="text-[11px] text-rose-400 mt-1">{{ simArgsError }}</div>
+          </div>
+
           <div class="flex justify-end">
             <n-button type="primary" :loading="simulating" @click="runSimulation">
               立即测算
@@ -414,6 +425,7 @@ const simForm = ref({
   environment: 'dev',
   tool_name: 'search_logs',
   command: '',
+  arguments: '',
   eval_time: '',
 })
 
@@ -607,7 +619,31 @@ function openSimulator() {
   showSimulator.value = true
 }
 
+const simArgsError = ref('')
+
+function parseSimArgs(): Record<string, any> | undefined {
+  const raw = simForm.value.arguments.trim()
+  simArgsError.value = ''
+  if (!raw) return undefined
+  try {
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      simArgsError.value = '工具参数必须是 JSON 对象'
+      return undefined
+    }
+    return parsed as Record<string, any>
+  } catch (e: any) {
+    simArgsError.value = `JSON 解析失败：${e?.message || e}`
+    return undefined
+  }
+}
+
 async function runSimulation() {
+  const args = parseSimArgs()
+  if (simArgsError.value) {
+    message.warning(simArgsError.value)
+    return
+  }
   simulating.value = true
   try {
     const resp = await apiFetch<{ data: PolicyEvalResult }>('/api/policies/dry-run', {
@@ -618,6 +654,7 @@ async function runSimulation() {
         environment: simForm.value.environment.trim() || 'dev',
         tool_name: simForm.value.tool_name.trim() || 'search_logs',
         command: simForm.value.command.trim(),
+        arguments: args,
         eval_time: simForm.value.eval_time.trim(),
       }),
     })

@@ -84,11 +84,14 @@ func (l *RedisLimiter) Allow(ctx context.Context, tokenID uint, ratePerMin, dail
 	}
 
 	dayEnd := time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, time.UTC)
+	// All keys for a token share the same hash tag ({tokenID}) so the Lua
+	// script touches a single slot. Without the tag, Redis Cluster rejects the
+	// EVAL with CROSSSLOT because window/day/sequence hash differently.
 	result, err := allowScript.Run(ctx, l.client,
 		[]string{
-			fmt.Sprintf("%s:%d:window", limiterKeyPrefix, tokenID),
-			fmt.Sprintf("%s:%d:day:%s", limiterKeyPrefix, tokenID, now.Format("2006-01-02")),
-			fmt.Sprintf("%s:%d:sequence", limiterKeyPrefix, tokenID),
+			tokenWindowKey(tokenID),
+			tokenDayKey(tokenID, now),
+			tokenSequenceKey(tokenID),
 		},
 		rateWindow.Milliseconds(), ratePerMin, dailyBudget, dayEnd.Unix(),
 	).Result()
@@ -117,15 +120,29 @@ func (l *RedisLimiter) Usage(tokenID uint) UsageSnapshot {
 	now := l.nowFunc().UTC()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	minuteCount, err := l.client.ZCard(ctx, fmt.Sprintf("%s:%d:window", limiterKeyPrefix, tokenID)).Result()
+	minuteCount, err := l.client.ZCard(ctx, tokenWindowKey(tokenID)).Result()
 	if err != nil {
 		return UsageSnapshot{}
 	}
-	dayCount, err := l.client.Get(ctx, fmt.Sprintf("%s:%d:day:%s", limiterKeyPrefix, tokenID, now.Format("2006-01-02"))).Int()
+	dayCount, err := l.client.Get(ctx, tokenDayKey(tokenID, now)).Int()
 	if err != nil && !errors.Is(err, redis.Nil) {
 		return UsageSnapshot{}
 	}
 	return UsageSnapshot{MinuteCount: int(minuteCount), DayCount: dayCount}
+}
+
+// tokenWindowKey / tokenDayKey / tokenSequenceKey all use the {tokenID} hash
+// tag so they land in the same cluster slot.
+func tokenWindowKey(tokenID uint) string {
+	return fmt.Sprintf("%s:{%d}:window", limiterKeyPrefix, tokenID)
+}
+
+func tokenDayKey(tokenID uint, now time.Time) string {
+	return fmt.Sprintf("%s:{%d}:day:%s", limiterKeyPrefix, tokenID, now.Format("2006-01-02"))
+}
+
+func tokenSequenceKey(tokenID uint) string {
+	return fmt.Sprintf("%s:{%d}:sequence", limiterKeyPrefix, tokenID)
 }
 
 func (l *RedisLimiter) Close() error {

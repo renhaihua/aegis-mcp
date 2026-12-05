@@ -238,6 +238,30 @@ func TestPolicyEvaluationPrecedenceDimensionsAndDryRun(t *testing.T) {
 		t.Fatalf("expected require_approval outside time window, got %+v", res)
 	}
 
+	// Case D0: a dry-run deny must remain observable even when a real
+	// auto_approve rule wins; DryRunHit must not be swallowed.
+	if _, err := svc.Create(CreatePolicyRequest{
+		Name:            "dry-deny-staging",
+		Priority:        50,
+		ProviderPattern: "builtin_ops",
+		EnvPattern:      "staging",
+		ToolPattern:     "search_*",
+		Effect:          gateway.PolicyEffectDeny,
+		DryRun:          true,
+	}); err != nil {
+		t.Fatalf("create dry deny: %v", err)
+	}
+	res, err = svc.Evaluate(ctx, gateway.PolicyEvalRequest{
+		ActorType:   "agent",
+		Provider:    "builtin_ops",
+		Environment: "staging",
+		ToolName:    "search_logs",
+		EvalTime:    nighttime,
+	})
+	if err != nil || res.Decision != gateway.PolicyEffectAutoApprove || !res.DryRunHit || res.WouldHaveEffect != gateway.PolicyEffectDeny {
+		t.Fatalf("expected auto_approve with dry-run evidence, got %+v err=%v", res, err)
+	}
+
 	// Case D: Overnight window 22:00-06:00 matches at 23:30.
 	res, err = svc.Evaluate(ctx, gateway.PolicyEvalRequest{
 		ActorType:   "agent",

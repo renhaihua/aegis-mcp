@@ -14,16 +14,18 @@ import (
 
 // IMCallbackHandler handles interactive approval callbacks from DingTalk, Feishu, and WeCom.
 type IMCallbackHandler struct {
-	settingsSvc *service.SettingsService
-	userSvc     *service.UserService
-	approvalSvc *service.ApprovalService
+	settingsSvc   *service.SettingsService
+	userSvc       *service.UserService
+	approvalSvc   *service.ApprovalService
+	callbackGuard *im.CallbackGuard
 }
 
 func NewIMCallbackHandler(settingsSvc *service.SettingsService, userSvc *service.UserService, approvalSvc *service.ApprovalService) *IMCallbackHandler {
 	return &IMCallbackHandler{
-		settingsSvc: settingsSvc,
-		userSvc:     userSvc,
-		approvalSvc: approvalSvc,
+		settingsSvc:   settingsSvc,
+		userSvc:       userSvc,
+		approvalSvc:   approvalSvc,
+		callbackGuard: im.NewCallbackGuard(),
 	}
 }
 
@@ -40,22 +42,44 @@ func (h *IMCallbackHandler) HandleCallback(c *gin.Context) {
 		return
 	}
 
-	// Verify HMAC signature against configured channel AppSecret.
+	// Fail-closed gate: channel must be enabled and a callback secret configured.
+	// An unconfigured secret previously made VerifyCallbackSignature a no-op,
+	// allowing anyone to forge approval decisions (AUD-01).
 	cfg, err := h.settingsSvc.Load()
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	var secret string
+	var chCfg service.IMChannelSettings
 	switch channel {
 	case "dingtalk":
-		secret = cfg.IM.DingTalk.AppSecret
+		chCfg = cfg.IM.DingTalk
 	case "feishu":
-		secret = cfg.IM.Feishu.AppSecret
+		chCfg = cfg.IM.Feishu
 	case "wecom":
-		secret = cfg.IM.WeCom.AppSecret
+		chCfg = cfg.IM.WeCom
 	}
-	if err := im.VerifyCallbackSignature(secret, c.GetHeader("X-Aegis-Timestamp"), rawBody, c.GetHeader("X-Aegis-Signature")); err != nil {
+	if !chCfg.Enabled {
+		c.JSON(http.StatusForbidden, gin.H{"error": "IM channel is disabled"})
+		return
+	}
+	if strings.TrimSpace(chCfg.AppSecret) == "" {
+		c.JSON(http.StatusForbidden, gin.H{"error": "IM callback secret is not configured"})
+		return
+	}
+
+	// Replay protection: timestamp freshness, then one-shot nonce consumption.
+	timestamp := c.GetHeader("X-Aegis-Timestamp")
+	if err := h.callbackGuard.ValidateTimestamp(timestamp); err != nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
+		return
+	}
+	if !h.callbackGuard.ConsumeNonce(c.GetHeader("X-Aegis-Nonce")) {
+		c.JSON(http.StatusConflict, gin.H{"error": "callback nonce already used"})
+		return
+	}
+
+	if err := im.VerifyCallbackSignature(chCfg.AppSecret, timestamp, rawBody, c.GetHeader("X-Aegis-Signature")); err != nil {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
 		return
 	}

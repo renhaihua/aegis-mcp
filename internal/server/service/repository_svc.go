@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"regexp"
 	"strings"
 	"time"
 
@@ -15,6 +16,21 @@ import (
 )
 
 var ErrRepositoryNotFound = errors.New("repository not found")
+
+var branchPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]*$`)
+
+// validateBranch rejects branch names that could be interpreted as git options
+// or contain path traversal sequences.
+func validateBranch(branch string) error {
+	branch = strings.TrimSpace(branch)
+	if branch == "" {
+		return errors.New("branch must not be empty")
+	}
+	if !branchPattern.MatchString(branch) || strings.Contains(branch, "..") {
+		return fmt.Errorf("invalid branch name %q", branch)
+	}
+	return nil
+}
 
 // RepositoryService manages Git repositories used by Built-in Ops pipelines.
 type RepositoryService struct {
@@ -56,6 +72,9 @@ func (s *RepositoryService) Create(repo *model.Repository) error {
 	if strings.TrimSpace(repo.DefaultBranch) == "" {
 		repo.DefaultBranch = "main"
 	}
+	if err := validateBranch(repo.DefaultBranch); err != nil {
+		return err
+	}
 	if strings.TrimSpace(repo.BuildType) == "" {
 		repo.BuildType = "shell"
 	}
@@ -75,6 +94,9 @@ func (s *RepositoryService) Update(id uint, in model.Repository) (*model.Reposit
 		existing.LocalPath = v
 	}
 	if v := strings.TrimSpace(in.DefaultBranch); v != "" {
+		if err := validateBranch(v); err != nil {
+			return nil, err
+		}
 		existing.DefaultBranch = v
 	}
 	if v := strings.TrimSpace(in.BuildType); v != "" {
@@ -109,12 +131,15 @@ func (s *RepositoryService) Pull(ctx context.Context, id uint, branch string) (m
 	if branch == "" {
 		branch = repo.DefaultBranch
 	}
+	if err := validateBranch(branch); err != nil {
+		return nil, err
+	}
 
 	runCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 
 	var outBuf bytes.Buffer
-	pullCmd := exec.CommandContext(runCtx, "git", "-C", repo.LocalPath, "pull", "--ff-only", "origin", branch)
+	pullCmd := exec.CommandContext(runCtx, "git", "-C", repo.LocalPath, "pull", "--ff-only", "origin", "--", branch)
 	pullCmd.Stdout = &outBuf
 	pullCmd.Stderr = &outBuf
 	pullErr := pullCmd.Run()

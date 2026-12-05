@@ -70,7 +70,7 @@
 
       <div class="pt-3 border-t border-slate-800/80 text-xs text-slate-500 flex items-center justify-between">
         <span>MCP Gateway · Fail-Safe</span>
-        <span>v0.2.0</span>
+        <span>v{{ serverVersion }}</span>
       </div>
     </div>
   </div>
@@ -88,6 +88,7 @@ const password = ref('')
 const loading = ref(false)
 const errorMsg = ref('')
 const ssoProviders = ref<SSOProvider[]>([])
+const serverVersion = ref('dev')
 
 async function fetchProviders() {
   try {
@@ -134,7 +135,17 @@ async function handleLogin() {
   }
 }
 
+async function fetchVersion() {
+  try {
+    const resp = await apiFetch<{ version?: string }>('/api/health')
+    if (resp?.version) serverVersion.value = resp.version
+  } catch {
+    // health is best-effort; fall back to 'dev'
+  }
+}
+
 onMounted(() => {
+  fetchVersion()
   const ssoError = route.query.sso_error
   if (typeof ssoError === 'string' && ssoError) {
     errorMsg.value = `单点登录失败：${ssoError}`

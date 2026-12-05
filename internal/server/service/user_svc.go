@@ -46,7 +46,7 @@ func (s *UserService) Login(username, password string) (string, string, *model.U
 	if err := auth.CheckPassword(user.PasswordHash, password); err != nil {
 		return "", "", nil, errors.New("invalid username or password")
 	}
-	access, err := auth.GenerateAccessToken(s.jwtCfg, user.ID, user.Username, user.RoleID, user.Role.Name, user.MustChangePwd)
+	access, err := auth.GenerateAccessToken(s.jwtCfg, user.ID, user.Username, user.RoleID, user.Role.Name, user.MustChangePwd, user.TokenVersion)
 	if err != nil {
 		return "", "", nil, fmt.Errorf("generate access token: %w", err)
 	}
@@ -73,7 +73,23 @@ func (s *UserService) RefreshAccessToken(refreshToken string) (string, error) {
 	if !user.Enabled {
 		return "", errors.New("account is disabled")
 	}
-	return auth.GenerateAccessToken(s.jwtCfg, user.ID, user.Username, user.RoleID, user.Role.Name, user.MustChangePwd)
+	return auth.GenerateAccessToken(s.jwtCfg, user.ID, user.Username, user.RoleID, user.Role.Name, user.MustChangePwd, user.TokenVersion)
+}
+
+// ValidateSession rejects tokens whose embedded version no longer matches the
+// user row (password change, forced logout) or whose account is disabled.
+func (s *UserService) ValidateSession(userID uint, tokenVersion int) error {
+	var user model.User
+	if err := s.db.Select("id", "enabled", "token_version").First(&user, userID).Error; err != nil {
+		return errors.New("user not found")
+	}
+	if !user.Enabled {
+		return errors.New("account is disabled")
+	}
+	if user.TokenVersion != tokenVersion {
+		return errors.New("token has been revoked")
+	}
+	return nil
 }
 
 // ChangePassword verifies oldPassword, updates PasswordHash, and clears MustChangePwd.
@@ -97,6 +113,7 @@ func (s *UserService) ChangePassword(userID uint, oldPassword, newPassword strin
 	}
 	user.PasswordHash = hash
 	user.MustChangePwd = false
+	user.TokenVersion++
 	return s.db.Save(&user).Error
 }
 
@@ -106,7 +123,7 @@ func (s *UserService) IssueAccessToken(userID uint) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return auth.GenerateAccessToken(s.jwtCfg, user.ID, user.Username, user.RoleID, user.Role.Name, user.MustChangePwd)
+	return auth.GenerateAccessToken(s.jwtCfg, user.ID, user.Username, user.RoleID, user.Role.Name, user.MustChangePwd, user.TokenVersion)
 }
 
 // Get loads a user with Role by ID.

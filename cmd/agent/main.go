@@ -30,15 +30,26 @@ func main() {
 	}
 
 	srv := &http.Server{
-		Addr:    fmt.Sprintf(":%d", cfg.Agent.Port),
-		Handler: ag.Handler(),
+		Addr:              fmt.Sprintf(":%d", cfg.Agent.Port),
+		Handler:           ag.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       60 * time.Second,
+		WriteTimeout:      300 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
 	go func() {
-		log.Printf("[aegis-agent] listening on http://0.0.0.0:%d", cfg.Agent.Port)
+		if cfg.Agent.TLSCertFile != "" {
+			log.Printf("[aegis-agent] listening on https://0.0.0.0:%d", cfg.Agent.Port)
+			if err := srv.ListenAndServeTLS(cfg.Agent.TLSCertFile, cfg.Agent.TLSKeyFile); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Fatalf("agent server error: %v", err)
+			}
+			return
+		}
+		log.Printf("[aegis-agent] WARNING: TLS is not configured, serving plaintext HTTP on :%d", cfg.Agent.Port)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("agent server error: %v", err)
 		}

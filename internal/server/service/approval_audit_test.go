@@ -10,6 +10,7 @@ import (
 	"aegis-mcp/internal/config"
 	"aegis-mcp/internal/database"
 	"aegis-mcp/internal/gateway"
+	"aegis-mcp/internal/gateway/gatewaytest"
 	"aegis-mcp/internal/limiter"
 	"aegis-mcp/internal/model"
 )
@@ -36,7 +37,7 @@ func TestApprovalLifecycleExecutionRecoveryAndExpiry(t *testing.T) {
 	approvalSvc := NewApprovalService(db, gw, settingsSvc)
 	auditSvc := NewAuditService(db, settingsSvc)
 	gw.SetApprovalHook(approvalSvc)
-	gw.RegisterProvider(gateway.NewBuiltinOpsProvider())
+	gw.RegisterProvider(gatewaytest.NewBuiltinOpsStub())
 
 	// 1. Trigger a prod call -> suspended with approval_id
 	res := gw.Invoke(context.Background(), gateway.CallRequest{
@@ -55,7 +56,7 @@ func TestApprovalLifecycleExecutionRecoveryAndExpiry(t *testing.T) {
 	}
 
 	// 2. Check status via GetStatus -> pending
-	st, err := approvalSvc.GetStatus(context.Background(), res.ApprovalID)
+	st, err := approvalSvc.GetStatus(context.Background(), res.ApprovalID, 0)
 	if err != nil || st["status"] != "pending" {
 		t.Fatalf("expected pending status, got %+v err=%v", st, err)
 	}

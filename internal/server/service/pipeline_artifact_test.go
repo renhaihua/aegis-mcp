@@ -67,7 +67,7 @@ func TestPipelineGoldenLoopFailureSelfDiagnosisBatchAndRollback(t *testing.T) {
 	// 1. Start live aegis-agent in temp dir
 	agentDir := t.TempDir()
 	ag, err := agent.New(&config.AgentConfig{
-		Agent: config.AgentSection{Port: 9100, Token: "ops-secret"},
+		Agent: config.AgentSection{Port: 9100, Token: "ops-secret-0123456789abcdef0123456789"},
 		Security: config.SecuritySection{
 			AllowedPaths:    []string{agentDir},
 			AllowedCommands: []string{"echo", "sh", "cat"},
@@ -93,20 +93,26 @@ func TestPipelineGoldenLoopFailureSelfDiagnosisBatchAndRollback(t *testing.T) {
 	repoSvc := NewRepositoryService(db)
 	artSvc := NewArtifactService(db, t.TempDir())
 	pipeSvc := NewPipelineService(db, nodeSvc, repoSvc, artSvc, ac)
+	pipeSvc.SetAllowLocalBuild(true)
 
-	node1 := &model.Node{Name: "app-01", Host: u.Hostname(), Port: agentPort, Token: "ops-secret", Environment: "test"}
-	node2 := &model.Node{Name: "app-02", Host: u.Hostname(), Port: agentPort, Token: "ops-secret", Environment: "test"}
+	node1 := &model.Node{Name: "app-01", Host: u.Hostname(), Port: agentPort, Token: "ops-secret-0123456789abcdef0123456789", Environment: "test"}
+	node2 := &model.Node{Name: "app-02", Host: u.Hostname(), Port: agentPort, Token: "ops-secret-0123456789abcdef0123456789", Environment: "test"}
 	_ = nodeSvc.Create(node1)
 	_ = nodeSvc.Create(node2)
 
-	// 3. Create temp local repo with a build script
+	// 3. Create temp local repo with build scripts. Shell semantics live inside
+	// the operator-controlled script, never in the API-supplied command string.
 	repoDir := t.TempDir()
+	failScript := filepath.Join(repoDir, "build-fail.sh")
+	_ = os.WriteFile(failScript, []byte("#!/bin/sh\necho '[ERROR] cannot find symbol: UserRepo' >&2\nexit 1\n"), 0o700)
+	okScript := filepath.Join(repoDir, "build-ok.sh")
+	_ = os.WriteFile(okScript, []byte("#!/bin/sh\nmkdir -p dist\necho 'binary-v1' > dist/app.bin\n"), 0o700)
 	repo := &model.Repository{
 		Name:            "demo-service",
 		LocalPath:       repoDir,
 		DefaultBranch:   "main",
 		BuildType:       "shell",
-		BuildCommand:    "echo '[ERROR] cannot find symbol: UserRepo' >&2; exit 1",
+		BuildCommand:    "./build-fail.sh",
 		ArtifactPattern: "dist/app.bin",
 	}
 	if err := repoSvc.Create(repo); err != nil {
@@ -114,7 +120,12 @@ func TestPipelineGoldenLoopFailureSelfDiagnosisBatchAndRollback(t *testing.T) {
 	}
 
 	logPath := filepath.Join(agentDir, "app.log")
-	deployPath := filepath.Join(agentDir, "app.bin")
+	// Trailing separator means "put the artifact inside this directory". The
+	// directory must survive the upload: an earlier bug replaced the whole
+	// deploy directory with the artifact file, which then broke every
+	// subsequent deploy command with "Not a directory".
+	deployDir := filepath.Join(agentDir, "deploy")
+	deployPath := deployDir + string(filepath.Separator)
 	hcJSON, _ := json.Marshal(HealthCheckConfig{
 		Enabled:        true,
 		Type:           "log",
@@ -138,7 +149,7 @@ func TestPipelineGoldenLoopFailureSelfDiagnosisBatchAndRollback(t *testing.T) {
 		BuildNodeID:       0,
 		TargetNodeIDsJSON: string(targetIDs),
 		DeployPath:        deployPath,
-		DeployCommand:     "echo deployed",
+		DeployCommand:     "sh " + filepath.Join(agentDir, "restart.sh"),
 		LogPath:           logPath,
 		HealthCheckJSON:   string(hcJSON),
 		BatchConfigJSON:   string(batchJSON),
@@ -157,12 +168,16 @@ func TestPipelineGoldenLoopFailureSelfDiagnosisBatchAndRollback(t *testing.T) {
 		t.Fatalf("expected build failure logs, got status=%s logs=%q", res.History.Status, res.FailureLogs)
 	}
 
-	// Step B: Fix build command, inject startup failure in app.log (no SERVER_READY, has NullPointerException)
+	// Step B: Fix build command, and make the "restart" append a startup failure
+	// to app.log (no SERVER_READY, has NullPointerException). The health probe
+	// only inspects bytes appended after the pre-restart baseline, so the log
+	// must be written by the deploy command itself, exactly like a real service.
 	_, _ = repoSvc.Update(repo.ID, model.Repository{
-		BuildCommand:    "mkdir -p dist && echo 'binary-v1' > dist/app.bin",
+		BuildCommand:    "./build-ok.sh",
 		ArtifactPattern: "dist/app.bin",
 	})
-	_ = os.WriteFile(logPath, []byte("INFO starting\nERROR java.lang.NullPointerException: config.dsn is null\n"), 0o600)
+	restartScript := filepath.Join(agentDir, "restart.sh")
+	_ = os.WriteFile(restartScript, []byte("#!/bin/sh\nprintf 'INFO starting\\nERROR java.lang.NullPointerException: config.dsn is null\\n' >> '"+logPath+"'\n"), 0o700)
 
 	res, err = pipeSvc.Run(context.Background(), pl.ID, "main", "agent", "cursor")
 	if err != nil {
@@ -172,8 +187,9 @@ func TestPipelineGoldenLoopFailureSelfDiagnosisBatchAndRollback(t *testing.T) {
 		t.Fatalf("expected auto-fetched failure stack trace in FailureLogs, got status=%s logs=%q", res.History.Status, res.FailureLogs)
 	}
 
-	// Step C: AI fixes startup issue -> app.log now has SERVER_READY -> batch 0 succeeds and pauses for batch 1!
-	_ = os.WriteFile(logPath, []byte("INFO starting\nINFO SERVER_READY on :8080\n"), 0o600)
+	// Step C: AI fixes the startup issue -> the restart now appends SERVER_READY
+	// -> batch 0 succeeds and pauses for batch 1.
+	_ = os.WriteFile(restartScript, []byte("#!/bin/sh\nprintf 'INFO starting\\nINFO SERVER_READY on :8080\\n' >> '"+logPath+"'\n"), 0o700)
 	res, err = pipeSvc.Run(context.Background(), pl.ID, "main", "agent", "cursor")
 	if err != nil {
 		t.Fatalf("run batch 0: %v", err)
@@ -189,6 +205,15 @@ func TestPipelineGoldenLoopFailureSelfDiagnosisBatchAndRollback(t *testing.T) {
 	}
 	if contRes.History.Status != "success" {
 		t.Fatalf("expected success after continue batch, got %+v", contRes.History)
+	}
+
+	// The deploy directory must still be a directory and must contain the
+	// artifact under its own name (regression: directory replaced by a file).
+	if info, err := os.Stat(deployDir); err != nil || !info.IsDir() {
+		t.Fatalf("deploy dir was not preserved as a directory: info=%v err=%v", info, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(deployDir, "app.bin")); err != nil || string(data) != "binary-v1\n" {
+		t.Fatalf("artifact not placed inside deploy dir: %q err=%v", data, err)
 	}
 
 	// Step E: Rollback verifies SHA256 and succeeds with trigger_type=rollback

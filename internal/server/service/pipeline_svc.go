@@ -12,10 +12,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"aegis-mcp/internal/model"
+	"aegis-mcp/internal/security"
 	"aegis-mcp/internal/server/agent_client"
 
 	"gorm.io/gorm"
@@ -54,21 +57,28 @@ type HealthCheckConfig struct {
 
 // DeployRunResult summarizes a pipeline execution or rollback with AI-native failure_logs.
 type DeployRunResult struct {
-	History       model.DeployHistory       `json:"history"`
-	Nodes         []model.DeployHistoryNode `json:"nodes"`
-	Artifact      *model.ArtifactVersion    `json:"artifact,omitempty"`
-	FailureLogs   string                    `json:"failure_logs,omitempty"`
-	AutoRolledBack bool                     `json:"auto_rolled_back,omitempty"`
+	History        model.DeployHistory       `json:"history"`
+	Nodes          []model.DeployHistoryNode `json:"nodes"`
+	Artifact       *model.ArtifactVersion    `json:"artifact,omitempty"`
+	FailureLogs    string                    `json:"failure_logs,omitempty"`
+	AutoRolledBack bool                      `json:"auto_rolled_back,omitempty"`
 }
 
 // PipelineService orchestrates Build -> Upload -> Deploy -> Health Gate -> Failure Self-Diagnosis -> Archive/Rollback.
 type PipelineService struct {
-	db          *gorm.DB
-	nodeSvc     *NodeService
-	repoSvc     *RepositoryService
-	artifactSvc *ArtifactService
-	agentClient *agent_client.Client
+	db              *gorm.DB
+	nodeSvc         *NodeService
+	repoSvc         *RepositoryService
+	artifactSvc     *ArtifactService
+	agentClient     *agent_client.Client
+	allowLocalBuild bool     // opt-in, false by default (see server.allow_local_build)
+	runLocks        sync.Map // pipeline ID -> *sync.Mutex, serialises runs per pipeline
 }
+
+// SetAllowLocalBuild enables/disables server-local builds. Disabled by default:
+// local builds bypass the Agent's host-level guards, so production deployments
+// should always use a dedicated remote build node.
+func (s *PipelineService) SetAllowLocalBuild(v bool) { s.allowLocalBuild = v }
 
 func NewPipelineService(
 	db *gorm.DB,
@@ -214,6 +224,12 @@ func (s *PipelineService) Run(ctx context.Context, pipelineID uint, branch, trig
 	if err != nil {
 		return nil, err
 	}
+	// Serialise runs of the same pipeline: two concurrent deploys would
+	// interleave artifact versions and health checks.
+	lockAny, _ := s.runLocks.LoadOrStore(p.ID, &sync.Mutex{})
+	runLock := lockAny.(*sync.Mutex)
+	runLock.Lock()
+	defer runLock.Unlock()
 	repo, err := s.repoSvc.Get(p.RepositoryID)
 	if err != nil {
 		return nil, fmt.Errorf("load repository: %w", err)
@@ -242,6 +258,40 @@ func (s *PipelineService) Run(ctx context.Context, pipelineID uint, branch, trig
 		logBuf.WriteString(line)
 		if !strings.HasSuffix(line, "\n") {
 			logBuf.WriteString("\n")
+		}
+	}
+
+	// 0. Materialise the requested branch before building. Without this the
+	// branch recorded on the history row would be cosmetic.
+	if strings.TrimSpace(repo.URL) != "" && strings.TrimSpace(branch) != "" {
+		var checkoutOut map[string]any
+		var checkoutErr error
+		if p.BuildNodeID > 0 {
+			buildNode, err := s.nodeSvc.Get(p.BuildNodeID)
+			if err != nil {
+				checkoutErr = fmt.Errorf("load build node %d: %w", p.BuildNodeID, err)
+			} else {
+				checkoutOut, checkoutErr = s.agentClient.GitPull(ctx, buildNode, &agent_client.GitPullRequest{
+					RepoPath: repo.LocalPath,
+					Branch:   branch,
+					Remote:   "origin",
+					Timeout:  120,
+				})
+			}
+		} else {
+			checkoutOut, checkoutErr = s.repoSvc.Pull(ctx, repo.ID, branch)
+		}
+		if checkoutErr != nil {
+			now := time.Now()
+			hist.Status = "failed"
+			hist.FailureLogs = fmt.Sprintf("checkout branch %q failed: %v", branch, checkoutErr)
+			hist.Logs = hist.FailureLogs
+			hist.FinishedAt = &now
+			_ = s.db.Save(&hist).Error
+			return &DeployRunResult{History: hist, FailureLogs: hist.FailureLogs}, nil
+		}
+		if sha, ok := checkoutOut["commit_sha"].(string); ok && sha != "" {
+			appendLog(fmt.Sprintf("[build] branch %s at %s", branch, sha))
 		}
 	}
 
@@ -331,7 +381,7 @@ func (s *PipelineService) Run(ctx context.Context, pipelineID uint, branch, trig
 			}, nil
 		}
 
-		batchFailed, batchFailureLogs := s.deployBatch(ctx, p, hcCfg, nodes, nodeRows, batchIdx, artifactBytes, &logBuf)
+		batchFailed, batchFailureLogs := s.deployBatch(ctx, p, hcCfg, nodes, nodeRows, batchIdx, artifactBytes, artifactName, &logBuf)
 		if batchFailed {
 			now := time.Now()
 			hist.Status = "failed"
@@ -363,6 +413,10 @@ func (s *PipelineService) Run(ctx context.Context, pipelineID uint, branch, trig
 	hist.Logs = logBuf.String()
 	hist.FinishedAt = &now
 	_ = s.db.Save(&hist).Error
+	if archived != nil {
+		_ = s.db.Model(&model.ArtifactVersion{}).Where("id = ?", archived.ID).Update("verified", true).Error
+		archived.Verified = true
+	}
 
 	return &DeployRunResult{
 		History:  hist,
@@ -407,10 +461,12 @@ func (s *PipelineService) ContinueBatch(ctx context.Context, historyID uint) (*D
 	}
 
 	var artifactBytes []byte
+	var artifactName string
 	var ver model.ArtifactVersion
 	if err := s.db.Where("history_id = ?", hist.ID).First(&ver).Error; err == nil && s.artifactSvc != nil {
 		if _, data, err := s.artifactSvc.VerifyAndRead(ver.ID); err == nil {
 			artifactBytes = data
+			artifactName = ver.ArtifactName
 		}
 	}
 
@@ -426,7 +482,7 @@ func (s *PipelineService) ContinueBatch(ctx context.Context, historyID uint) (*D
 	var logBuf strings.Builder
 	logBuf.WriteString(hist.Logs)
 	hcCfg := parseHealthCheckConfig(p.HealthCheckJSON)
-	failed, failLogs := s.deployBatch(ctx, p, hcCfg, nodes, nodeRows, nextBatch, artifactBytes, &logBuf)
+	failed, failLogs := s.deployBatch(ctx, p, hcCfg, nodes, nodeRows, nextBatch, artifactBytes, artifactName, &logBuf)
 	if failed {
 		now := time.Now()
 		hist.Status = "failed"
@@ -520,7 +576,7 @@ func (s *PipelineService) Rollback(ctx context.Context, pipelineID, artifactID u
 	}
 
 	hcCfg := parseHealthCheckConfig(p.HealthCheckJSON)
-	failed, failLogs := s.deployBatch(ctx, p, hcCfg, nodes, nodeRows, 0, artifactBytes, &logBuf)
+	failed, failLogs := s.deployBatch(ctx, p, hcCfg, nodes, nodeRows, 0, artifactBytes, ver.ArtifactName, &logBuf)
 	now := time.Now()
 	hist.Logs = logBuf.String()
 	hist.FinishedAt = &now
@@ -539,6 +595,26 @@ func (s *PipelineService) Rollback(ctx context.Context, pipelineID, artifactID u
 	}, nil
 }
 
+// resolveDeployTarget turns the pipeline's deploy_path into the exact file the
+// agent should write. A trailing separator means "place the artifact inside
+// this directory, keeping its own name"; anything else is treated as the full
+// destination file. The agent additionally refuses to replace an existing
+// directory, so a mis-configured "/opt/app" fails loudly instead of replacing
+// the application tree with a single artifact file.
+func resolveDeployTarget(deployPath, artifactName string) string {
+	deployPath = strings.TrimSpace(deployPath)
+	if deployPath == "" {
+		return ""
+	}
+	if artifactName == "" {
+		artifactName = "artifact.bin"
+	}
+	if strings.HasSuffix(deployPath, "/") || strings.HasSuffix(deployPath, string(filepath.Separator)) {
+		return filepath.Join(deployPath, filepath.Base(artifactName))
+	}
+	return deployPath
+}
+
 func (s *PipelineService) deployBatch(
 	ctx context.Context,
 	p *model.DeployPipeline,
@@ -547,6 +623,7 @@ func (s *PipelineService) deployBatch(
 	nodeRows []model.DeployHistoryNode,
 	batchIdx int,
 	artifactBytes []byte,
+	artifactName string,
 	logBuf *strings.Builder,
 ) (bool, string) {
 	var failParts []string
@@ -564,10 +641,10 @@ func (s *PipelineService) deployBatch(
 		var nodeLog strings.Builder
 
 		// Step A: Upload artifact (direct or chunked)
-		if len(artifactBytes) > 0 && strings.TrimSpace(p.DeployPath) != "" {
+		if target := resolveDeployTarget(p.DeployPath, artifactName); len(artifactBytes) > 0 && target != "" {
 			row.Status = "uploading"
 			_ = s.db.Save(row).Error
-			if err := s.uploadArtifact(ctx, node, p.DeployPath, artifactBytes); err != nil {
+			if err := s.uploadArtifact(ctx, node, target, artifactBytes); err != nil {
 				s.failNode(row, &nodeLog, fmt.Sprintf("[upload] failed on %s: %v", node.Name, err), "")
 				logBuf.WriteString(nodeLog.String())
 				failParts = append(failParts, row.FailureLogs)
@@ -575,7 +652,23 @@ func (s *PipelineService) deployBatch(
 				continue
 			}
 			row.Status = "uploaded"
-			nodeLog.WriteString(fmt.Sprintf("[upload] uploaded %d bytes to %s:%s\n", len(artifactBytes), node.Name, p.DeployPath))
+			nodeLog.WriteString(fmt.Sprintf("[upload] uploaded %d bytes to %s:%s\n", len(artifactBytes), node.Name, target))
+		}
+
+		// Step B0: For log-based health gates, record the log position BEFORE
+		// restarting. The post-restart probe then only scans bytes appended
+		// after this point, so a stale "started" line from a previous run can no
+		// longer make a failed restart look healthy.
+		var logBaseline *agent_client.HealthCheckResponse
+		if hcCfg.Enabled && strings.EqualFold(strings.TrimSpace(hcCfg.Type), "log") && strings.TrimSpace(hcCfg.LogPath) != "" {
+			if base, err := s.agentClient.HealthCheck(ctx, node, &agent_client.HealthCheckRequest{
+				Type:         "log",
+				LogPath:      hcCfg.LogPath,
+				Keyword:      hcCfg.Keyword,
+				BaselineOnly: true,
+			}); err == nil {
+				logBaseline = base
+			}
 		}
 
 		// Step B: Execute deploy / restart command
@@ -615,6 +708,11 @@ func (s *PipelineService) deployBatch(
 				Keyword:        hcCfg.Keyword,
 				TimeoutSeconds: hcCfg.TimeoutSeconds,
 				Retries:        hcCfg.Retries,
+			}
+			if logBaseline != nil {
+				offset := logBaseline.LogOffset
+				hcReq.SinceOffset = &offset
+				hcReq.SinceInode = logBaseline.LogInode
 			}
 			hcResp, err := s.agentClient.HealthCheck(ctx, node, hcReq)
 			if err != nil || !hcResp.OK {
@@ -772,9 +870,9 @@ func (s *PipelineService) executeBuild(ctx context.Context, p *model.DeployPipel
 		var artBytes []byte
 		artName := ""
 		if pat := strings.TrimSpace(repo.ArtifactPattern); pat != "" {
-			fullPath := pat
-			if !filepath.IsAbs(fullPath) {
-				fullPath = filepath.Join(repo.LocalPath, pat)
+			fullPath, err := s.resolveRemoteArtifactPath(ctx, buildNode, repo.LocalPath, pat)
+			if err != nil {
+				return nil, "", "", execResp.Output, err
 			}
 			b, err := s.agentClient.DownloadFile(ctx, buildNode, fullPath)
 			if err != nil {
@@ -786,15 +884,27 @@ func (s *PipelineService) executeBuild(ctx context.Context, p *model.DeployPipel
 		return artBytes, artName, "", execResp.Output, nil
 	}
 
-	// Local server build mode (BuildNodeID == 0)
+	// Local server build mode (BuildNodeID == 0) is opt-in and shell-free.
+	if !s.allowLocalBuild {
+		return nil, "", "", "", fmt.Errorf("server-local build is disabled; configure a remote build node or set server.allow_local_build=true")
+	}
+	if err := security.NewPathGuard([]string{repo.LocalPath}).Validate(repo.LocalPath); err != nil {
+		return nil, "", "", "", fmt.Errorf("local build path rejected: %w", err)
+	}
+	argv, err := security.ParseShellArgv(cmdStr)
+	if err != nil {
+		return nil, "", "", "", fmt.Errorf("invalid build command: %w", err)
+	}
 	runCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(runCtx, "sh", "-c", cmdStr)
+	// exec.Command (not CommandContext) + RunWithTimeout so a timed-out build
+	// kills its whole process group instead of orphaning grandchildren.
+	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Dir = repo.LocalPath
 	var outBuf bytes.Buffer
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &outBuf
-	err := cmd.Run()
+	err = security.RunWithTimeout(runCtx, cmd, 5*time.Minute)
 
 	commitSHA := ""
 	shaCmd := exec.CommandContext(runCtx, "git", "-C", repo.LocalPath, "rev-parse", "--short", "HEAD")
@@ -823,11 +933,51 @@ func (s *PipelineService) executeBuild(ctx context.Context, p *model.DeployPipel
 
 func (s *PipelineService) findPreviousArtifact(pipelineID, excludeHistoryID uint) *model.ArtifactVersion {
 	var ver model.ArtifactVersion
-	if err := s.db.Where("pipeline_id = ? AND history_id != ?", pipelineID, excludeHistoryID).
+	if err := s.db.Where("pipeline_id = ? AND history_id != ? AND verified = ?", pipelineID, excludeHistoryID, true).
 		Order("id DESC").First(&ver).Error; err != nil {
 		return nil
 	}
 	return &ver
+}
+
+// resolveRemoteArtifactPath expands a glob pattern on a remote build node.
+// Globs cannot be expanded locally because the files live on the agent host, so
+// we list the parent directory through the agent API and match names there.
+func (s *PipelineService) resolveRemoteArtifactPath(ctx context.Context, node *model.Node, baseDir, pattern string) (string, error) {
+	full := pattern
+	if !filepath.IsAbs(full) {
+		full = filepath.Join(baseDir, pattern)
+	}
+	if !strings.ContainsAny(full, "*?[") {
+		return full, nil
+	}
+	dir := filepath.Dir(full)
+	namePattern := filepath.Base(full)
+	resp, err := s.agentClient.ListDir(ctx, node, dir)
+	if err != nil {
+		return "", fmt.Errorf("list artifact directory %s on build node: %w", dir, err)
+	}
+	entries, _ := resp["entries"].([]any)
+	var names []string
+	for _, raw := range entries {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		name, _ := m["name"].(string)
+		isDir, _ := m["is_dir"].(bool)
+		if name == "" || isDir || strings.HasSuffix(name, "/") {
+			continue
+		}
+		if matched, _ := filepath.Match(namePattern, name); matched {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		return "", fmt.Errorf("artifact not found matching pattern %q in %s on build node", pattern, dir)
+	}
+	sort.Strings(names)
+	return filepath.Join(dir, names[len(names)-1]), nil
 }
 
 func resolveArtifactPath(baseDir, pattern string) string {
