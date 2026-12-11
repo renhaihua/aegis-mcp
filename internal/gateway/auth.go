@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -217,21 +216,13 @@ func extractMCPToken(r *http.Request) string {
 	return ""
 }
 
+// extractClientIP resolves the caller identity through the shared
+// trusted-proxy-aware resolver so MCP auth lockout and audit records agree:
+// X-Forwarded-For / X-Real-IP are honored only when the direct TCP peer is a
+// configured trusted proxy; otherwise the peer address is used and forged
+// headers cannot bypass the per-IP lockout.
 func extractClientIP(r *http.Request) string {
-	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-		parts := strings.Split(xff, ",")
-		if first := strings.TrimSpace(parts[0]); first != "" {
-			return first
-		}
-	}
-	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
-		return xri
-	}
-	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
-	if err == nil && host != "" {
-		return host
-	}
-	return strings.TrimSpace(r.RemoteAddr)
+	return audit.ClientIP(r)
 }
 
 func writeAuthJSON(w http.ResponseWriter, status int, payload map[string]any) {

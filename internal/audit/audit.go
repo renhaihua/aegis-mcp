@@ -10,8 +10,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"net"
-	"net/http"
 	"strings"
 	"unicode/utf8"
 )
@@ -92,28 +90,6 @@ func NewTraceID() string {
 	return hex.EncodeToString(buf)
 }
 
-// ClientIP extracts the caller address from a request, preferring proxy
-// headers and falling back to RemoteAddr.
-func ClientIP(r *http.Request) string {
-	if r == nil {
-		return ""
-	}
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		parts := strings.Split(xff, ",")
-		if v := strings.TrimSpace(parts[0]); v != "" {
-			return v
-		}
-	}
-	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
-		return xri
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err == nil {
-		return host
-	}
-	return r.RemoteAddr
-}
-
 // TargetFromArgs derives a short target description from tool arguments.
 func TargetFromArgs(args map[string]interface{}) string {
 	if len(args) == 0 {
@@ -152,6 +128,12 @@ func Truncate(s string, n int) string {
 	return s[:cut] + fmt.Sprintf("…(truncated,%dB)", len(s))
 }
 
+// RedactText scrubs inline secrets from a plain (non-JSON) string such as an
+// error message and caps its length for safe audit storage.
+func RedactText(s string) string {
+	return Truncate(redactInlineSecrets(s), maxStringLen)
+}
+
 func sanitize(v interface{}) interface{} {
 	switch val := v.(type) {
 	case nil:
@@ -178,8 +160,23 @@ func sanitize(v interface{}) interface{} {
 		return fmt.Sprintf("<binary %d bytes>", len(val))
 	case string:
 		return sanitizeString(val)
-	default:
+	case bool, int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64, float32, float64:
+		// Scalar JSON values pass through untouched; the default branch below
+		// round-trips composites into these types, so this case also guarantees
+		// termination of the recursion.
 		return val
+	default:
+		// Structs and other composite values: round-trip through JSON so
+		// field-level redaction (password/token/content keys, oversized
+		// strings) still applies to typed results like gateway.CallResult.
+		if b, err := json.Marshal(val); err == nil {
+			var decoded interface{}
+			if err := json.Unmarshal(b, &decoded); err == nil {
+				return sanitize(decoded)
+			}
+		}
+		return Truncate(fmt.Sprintf("%v", val), maxStringLen)
 	}
 }
 

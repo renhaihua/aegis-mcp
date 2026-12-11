@@ -143,12 +143,16 @@ func (h *PolicyHandler) ApplyTemplate(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body: " + err.Error()})
 		return
 	}
-	items, err := h.svc.ApplyTemplate(body.TemplateID, body.Mode)
+	items, deletedNonBuiltin, err := h.svc.ApplyTemplate(body.TemplateID, body.Mode)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"items": items, "total": len(items)})
+	c.JSON(http.StatusOK, gin.H{
+		"items":              items,
+		"total":              len(items),
+		"deleted_non_builtin": deletedNonBuiltin,
+	})
 }
 
 func writePolicyError(c *gin.Context, err error) {

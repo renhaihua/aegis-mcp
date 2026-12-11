@@ -297,7 +297,7 @@ func TestRepositoryHandlersIgnoreMassAssignmentFields(t *testing.T) {
 
 func TestPipelineHandlersCRUDAndProdGuard(t *testing.T) {
 	env := newTestEnv(t)
-	if _, err := env.policySvc.ApplyTemplate(service.DefaultPolicyTemplateID, "merge"); err != nil {
+	if _, _, err := env.policySvc.ApplyTemplate(service.DefaultPolicyTemplateID, "merge"); err != nil {
 		t.Fatalf("seed policy template: %v", err)
 	}
 	if rules, err := env.policySvc.List(); err != nil || len(rules) == 0 {

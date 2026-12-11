@@ -110,9 +110,9 @@ type ApprovalPolicy struct {
 	EnvPattern      string    `gorm:"size:128;default:'*'" json:"env_pattern"`
 	ToolPattern     string    `gorm:"size:128;default:'*'" json:"tool_pattern"`
 	RiskScope       string    `gorm:"size:32;default:''" json:"risk_scope"` // "" or "*" = all | high_risk | read_only
-	CommandPrefixes string    `gorm:"type:text" json:"command_prefixes"` // JSON array of allowed command prefixes
-	TimeWindow      string    `gorm:"size:64" json:"time_window"`        // e.g. "09:00-18:00"
-	Effect          string    `gorm:"size:32;not null" json:"effect"`    // deny | require_approval | auto_approve
+	CommandPrefixes string    `gorm:"type:text" json:"command_prefixes"`    // JSON array of allowed command prefixes
+	TimeWindow      string    `gorm:"size:64" json:"time_window"`           // e.g. "09:00-18:00"
+	Effect          string    `gorm:"size:32;not null" json:"effect"`       // deny | require_approval | auto_approve
 	DryRun          bool      `gorm:"default:false" json:"dry_run"`
 	Enabled         bool      `gorm:"default:true" json:"enabled"`
 	CreatedAt       time.Time `json:"created_at"`
@@ -121,19 +121,23 @@ type ApprovalPolicy struct {
 
 // ApprovalRequest records every governed action (manual approval or auto-approved replay).
 type ApprovalRequest struct {
-	ID             uint   `gorm:"primaryKey" json:"id"`
-	TraceID        string `gorm:"size:64;index;not null" json:"trace_id"`
-	ActorType      string `gorm:"size:32;not null" json:"actor_type"` // agent | user | system
-	ActorID        uint   `json:"actor_id"`
-	ActorName      string `gorm:"size:128" json:"actor_name"`
-	Provider       string `gorm:"size:64;not null" json:"provider"`
-	Environment    string `gorm:"size:32" json:"environment"`
-	ToolName       string `gorm:"size:192;index;not null" json:"tool_name"`
-	ArgumentsJSON  string `gorm:"type:text" json:"arguments_json"`
-	Status         string `gorm:"size:32;index;index:idx_approval_status_exp,priority:1;not null" json:"status"` // pending | executing | approved | rejected | expired | execution_failed | auto_approved
-	DecisionSource string `gorm:"size:32" json:"decision_source"`                                                // manual | policy | im_card
-	PolicyID       uint   `json:"policy_id"`
-	PolicySnapshot string `gorm:"type:text" json:"policy_snapshot"`
+	ID            uint   `gorm:"primaryKey" json:"id"`
+	TraceID       string `gorm:"size:64;index;not null" json:"trace_id"`
+	ActorType     string `gorm:"size:32;not null" json:"actor_type"` // agent | user | system
+	ActorID       uint   `json:"actor_id"`
+	ActorName     string `gorm:"size:128" json:"actor_name"`
+	Provider      string `gorm:"size:64;not null" json:"provider"`
+	Environment   string `gorm:"size:32" json:"environment"`
+	ToolName      string `gorm:"size:192;index;not null" json:"tool_name"`
+	ArgumentsJSON string `gorm:"type:text" json:"arguments_json"`
+	// ArgumentsCipher stores the full approval arguments encrypted at rest
+	// ("enc:v1:"). ArgumentsJSON only keeps a redacted preview for UI/replay;
+	// legacy rows without a cipher fall back to ArgumentsJSON for execution.
+	ArgumentsCipher string `gorm:"type:text" json:"-"`
+	Status          string `gorm:"size:32;index;index:idx_approval_status_exp,priority:1;not null" json:"status"` // pending | executing | approved | rejected | expired | execution_failed | auto_approved
+	DecisionSource  string `gorm:"size:32" json:"decision_source"`                                                // manual | policy | im_card
+	PolicyID        uint   `json:"policy_id"`
+	PolicySnapshot  string `gorm:"type:text" json:"policy_snapshot"`
 	// IMMessageID stores per-channel message ids as a JSON object
 	// ({"feishu":"om_x",...}) so a resolved approval can update the original
 	// card in place instead of sending a detached follow-up.

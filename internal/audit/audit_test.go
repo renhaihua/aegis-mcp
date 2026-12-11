@@ -46,9 +46,55 @@ func TestClientIP(t *testing.T) {
 	if got := ClientIP(r); got != "10.1.2.3" {
 		t.Errorf("ClientIP = %q, want 10.1.2.3", got)
 	}
+	// Fail-closed default: proxy headers from unconfigured peers are ignored.
+	r.Header.Set("X-Forwarded-For", "192.168.1.9, 10.0.0.1")
+	if got := ClientIP(r); got != "10.1.2.3" {
+		t.Errorf("ClientIP with forged XFF = %q, want 10.1.2.3", got)
+	}
+}
+
+func TestClientIPTrustedProxy(t *testing.T) {
+	if err := SetDefaultTrustedProxies([]string{"10.1.2.3"}); err != nil {
+		t.Fatalf("set trusted proxies: %v", err)
+	}
+	t.Cleanup(func() { _ = SetDefaultTrustedProxies(nil) })
+
+	r, _ := http.NewRequest("POST", "/message", nil)
+	r.RemoteAddr = "10.1.2.3:4567"
 	r.Header.Set("X-Forwarded-For", "192.168.1.9, 10.0.0.1")
 	if got := ClientIP(r); got != "192.168.1.9" {
-		t.Errorf("ClientIP with XFF = %q, want 192.168.1.9", got)
+		t.Errorf("ClientIP via trusted proxy = %q, want 192.168.1.9", got)
+	}
+	// X-Real-IP fallback when XFF is absent.
+	r.Header.Del("X-Forwarded-For")
+	r.Header.Set("X-Real-IP", "192.168.1.10")
+	if got := ClientIP(r); got != "192.168.1.10" {
+		t.Errorf("ClientIP via trusted proxy XRI = %q, want 192.168.1.10", got)
+	}
+	// Untrusted peers still cannot forge headers.
+	r.RemoteAddr = "10.9.9.9:5000"
+	if got := ClientIP(r); got != "10.9.9.9" {
+		t.Errorf("ClientIP from untrusted peer = %q, want 10.9.9.9", got)
+	}
+}
+
+func TestNewTrustedProxyResolver(t *testing.T) {
+	r, err := NewTrustedProxyResolver([]string{"10.0.0.5", "10.0.0.0/8", "fd00::/8"})
+	if err != nil {
+		t.Fatalf("resolver: %v", err)
+	}
+	if !r.IsTrustedPeer("10.0.0.5") || !r.IsTrustedPeer("10.1.2.3") || !r.IsTrustedPeer("fd12::1") {
+		t.Error("expected listed IPs and CIDR members to be trusted")
+	}
+	if r.IsTrustedPeer("192.168.1.1") || r.IsTrustedPeer("2001:db8::1") || r.IsTrustedPeer("not-an-ip") {
+		t.Error("expected non-members to be untrusted")
+	}
+	if _, err := NewTrustedProxyResolver([]string{"nonsense"}); err == nil {
+		t.Error("expected invalid CIDR to fail")
+	}
+	empty, _ := NewTrustedProxyResolver(nil)
+	if empty.IsTrustedPeer("10.0.0.5") {
+		t.Error("empty resolver must trust nothing")
 	}
 }
 

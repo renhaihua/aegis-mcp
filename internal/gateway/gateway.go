@@ -755,7 +755,6 @@ func (g *Gateway) recordApprovalReevalAudit(req CallRequest, status string, snap
 	if g.auditWriter == nil {
 		return
 	}
-	raw, _ := json.Marshal(snapshot)
 	kind := "mcp_tool"
 	if req.Provider != "" && req.Provider != "builtin_ops" {
 		kind = "upstream_mcp"
@@ -771,10 +770,15 @@ func (g *Gateway) recordApprovalReevalAudit(req CallRequest, status string, snap
 		Decision:    "approved_reeval",
 		Status:      status,
 		ClientIP:    req.ClientIP,
-		RequestJSON: string(raw),
+		RequestJSON: audit.Redact(snapshot),
 		CreatedAt:   time.Now(),
 	})
 }
+
+// MaxApprovalPayloadBytes caps the serialized tool arguments that may be
+// suspended into an ApprovalRequest (encrypted at rest). Larger payloads are
+// rejected with a structured, actionable result instead of persisting them.
+const MaxApprovalPayloadBytes = 2 << 20 // 2MB
 
 func (g *Gateway) suspendForApproval(
 	ctx context.Context,
@@ -785,6 +789,15 @@ func (g *Gateway) suspendForApproval(
 	auditStatus string,
 	start time.Time,
 ) CallResult {
+	if raw, err := json.Marshal(req.Arguments); err == nil && len(raw) > MaxApprovalPayloadBytes {
+		res := CallResult{
+			Code:    "payload_too_large_for_approval",
+			Message: fmt.Sprintf("tool arguments are %d bytes, exceeding the %d byte approval payload limit; split the call (e.g. use upload_file_chunk for large content) or reduce the arguments and retry", len(raw), MaxApprovalPayloadBytes),
+			TraceID: req.TraceID,
+		}
+		g.recordAudit(req, "denied", "error", res, time.Since(start))
+		return res
+	}
 	g.mu.RLock()
 	ah := g.approvalHook
 	g.mu.RUnlock()
@@ -826,8 +839,9 @@ func (g *Gateway) recordAudit(req CallRequest, decision, status string, res Call
 	if g.auditWriter == nil {
 		return
 	}
-	reqBytes, _ := json.Marshal(req.Arguments)
-	resBytes, _ := json.Marshal(res)
+	// Audit rows must never carry raw secrets or oversized payloads: arguments
+	// and results go through the shared redactor (password/token/content keys
+	// scrubbed, strings capped, whole document limited to 8KB).
 	kind := "mcp_tool"
 	if req.Provider != "" && req.Provider != "builtin_ops" {
 		kind = "upstream_mcp"
@@ -844,9 +858,9 @@ func (g *Gateway) recordAudit(req CallRequest, decision, status string, res Call
 		Status:       status,
 		DurationMs:   dur.Milliseconds(),
 		ClientIP:     req.ClientIP,
-		RequestJSON:  string(reqBytes),
-		ResponseJSON: string(resBytes),
-		ErrorMessage: res.Message,
+		RequestJSON:  audit.Redact(req.Arguments),
+		ResponseJSON: audit.Redact(res),
+		ErrorMessage: audit.RedactText(res.Message),
 		CreatedAt:    time.Now(),
 	})
 }

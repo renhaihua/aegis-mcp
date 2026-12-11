@@ -9,19 +9,22 @@ import (
 	"strings"
 	"time"
 
+	"aegis-mcp/internal/audit"
 	"aegis-mcp/internal/gateway"
 	"aegis-mcp/internal/im"
 	"aegis-mcp/internal/model"
+	"aegis-mcp/internal/security"
 
 	"gorm.io/gorm"
 )
 
 var (
-	ErrApprovalNotFound     = errors.New("approval request not found")
-	ErrApprovalNotPending   = errors.New("approval request is no longer pending")
-	ErrApprovalNotExecuting = errors.New("approval request is no longer in executing state")
-	ErrApprovalExpired      = errors.New("approval request has expired")
-	ErrInvalidReviewAction  = errors.New("decision must be 'approved' or 'rejected'")
+	ErrApprovalNotFound        = errors.New("approval request not found")
+	ErrApprovalNotPending      = errors.New("approval request is no longer pending")
+	ErrApprovalNotExecuting    = errors.New("approval request is no longer in executing state")
+	ErrApprovalExpired         = errors.New("approval request has expired")
+	ErrInvalidReviewAction     = errors.New("decision must be 'approved' or 'rejected'")
+	ErrApprovalPayloadTooLarge = errors.New("approval arguments exceed the maximum payload size")
 )
 
 // ApprovalListFilter filters approval requests for pagination.
@@ -77,6 +80,44 @@ func (s *ApprovalService) WaitForPendingExecutions(ctx context.Context) error {
 	return s.runner.Wait(ctx)
 }
 
+// buildApprovalArguments derives the two persisted representations of the
+// suspended call arguments: a redacted preview for ArgumentsJSON (UI/replay
+// only) and the KeyRing-encrypted full payload for ArgumentsCipher. Oversized
+// payloads are rejected so the approval store never keeps multi-MB blobs.
+func buildApprovalArguments(args map[string]any) (preview, cipher string, err error) {
+	raw, err := json.Marshal(args)
+	if err != nil {
+		return "", "", err
+	}
+	if len(raw) > gateway.MaxApprovalPayloadBytes {
+		return "", "", fmt.Errorf("%w: %d bytes > %d bytes", ErrApprovalPayloadTooLarge, len(raw), gateway.MaxApprovalPayloadBytes)
+	}
+	preview = audit.Redact(args)
+	kr, err := security.DefaultKeyRing()
+	if err != nil {
+		return "", "", err
+	}
+	cipher, err = kr.EncryptSecret(string(raw))
+	if err != nil {
+		return "", "", err
+	}
+	return preview, cipher, nil
+}
+
+// executionArgumentsJSON resolves the full arguments needed to resume a
+// suspended call: decrypt ArgumentsCipher when present, else fall back to
+// ArgumentsJSON unchanged (legacy rows stored the full payload there).
+func (s *ApprovalService) executionArgumentsJSON(row model.ApprovalRequest) (string, error) {
+	if strings.HasPrefix(row.ArgumentsCipher, security.EncryptedPrefix) {
+		kr, err := security.DefaultKeyRing()
+		if err != nil {
+			return "", err
+		}
+		return kr.DecryptSecret(row.ArgumentsCipher)
+	}
+	return row.ArgumentsJSON, nil
+}
+
 // CreatePending persists a new pending ApprovalRequest when Gateway intercepts a call.
 func (s *ApprovalService) CreatePending(_ context.Context, in gateway.ApprovalCreateInput) (uint, error) {
 	ttlHours := 24
@@ -86,7 +127,10 @@ func (s *ApprovalService) CreatePending(_ context.Context, in gateway.ApprovalCr
 		}
 	}
 	expiresAt := s.nowFunc().Add(time.Duration(ttlHours) * time.Hour)
-	argsBytes, _ := json.Marshal(in.Arguments)
+	preview, cipher, err := buildApprovalArguments(in.Arguments)
+	if err != nil {
+		return 0, err
+	}
 
 	actorType := strings.TrimSpace(in.ActorType)
 	if actorType == "" {
@@ -94,19 +138,20 @@ func (s *ApprovalService) CreatePending(_ context.Context, in gateway.ApprovalCr
 	}
 
 	row := model.ApprovalRequest{
-		TraceID:        in.TraceID,
-		ActorType:      actorType,
-		ActorID:        in.ActorID,
-		ActorName:      in.ActorName,
-		Provider:       in.Provider,
-		Environment:    in.Environment,
-		ToolName:       in.ToolName,
-		ArgumentsJSON:  string(argsBytes),
-		Status:         "pending",
-		DecisionSource: "policy",
-		PolicyID:       in.PolicyID,
-		PolicySnapshot: in.PolicySnapshot,
-		ExpiresAt:      &expiresAt,
+		TraceID:         in.TraceID,
+		ActorType:       actorType,
+		ActorID:         in.ActorID,
+		ActorName:       in.ActorName,
+		Provider:        in.Provider,
+		Environment:     in.Environment,
+		ToolName:        in.ToolName,
+		ArgumentsJSON:   preview,
+		ArgumentsCipher: cipher,
+		Status:          "pending",
+		DecisionSource:  "policy",
+		PolicyID:        in.PolicyID,
+		PolicySnapshot:  in.PolicySnapshot,
+		ExpiresAt:       &expiresAt,
 	}
 	if err := s.db.Create(&row).Error; err != nil {
 		return 0, err
@@ -117,25 +162,29 @@ func (s *ApprovalService) CreatePending(_ context.Context, in gateway.ApprovalCr
 
 // RecordAutoApproved writes an auto_approved record so all governed actions support one-screen replay.
 func (s *ApprovalService) RecordAutoApproved(_ context.Context, in gateway.ApprovalCreateInput, resultNote string) error {
-	argsBytes, _ := json.Marshal(in.Arguments)
+	preview, cipher, err := buildApprovalArguments(in.Arguments)
+	if err != nil {
+		return err
+	}
 	actorType := strings.TrimSpace(in.ActorType)
 	if actorType == "" {
 		actorType = "agent"
 	}
 	row := model.ApprovalRequest{
-		TraceID:        in.TraceID,
-		ActorType:      actorType,
-		ActorID:        in.ActorID,
-		ActorName:      in.ActorName,
-		Provider:       in.Provider,
-		Environment:    in.Environment,
-		ToolName:       in.ToolName,
-		ArgumentsJSON:  string(argsBytes),
-		Status:         "auto_approved",
-		DecisionSource: "policy",
-		PolicyID:       in.PolicyID,
-		PolicySnapshot: in.PolicySnapshot,
-		ResultNote:     resultNote,
+		TraceID:         in.TraceID,
+		ActorType:       actorType,
+		ActorID:         in.ActorID,
+		ActorName:       in.ActorName,
+		Provider:        in.Provider,
+		Environment:     in.Environment,
+		ToolName:        in.ToolName,
+		ArgumentsJSON:   preview,
+		ArgumentsCipher: cipher,
+		Status:          "auto_approved",
+		DecisionSource:  "policy",
+		PolicyID:        in.PolicyID,
+		PolicySnapshot:  in.PolicySnapshot,
+		ResultNote:      resultNote,
 	}
 	return s.db.Create(&row).Error
 }
@@ -308,8 +357,24 @@ func (s *ApprovalService) Review(_ context.Context, id uint, reviewerID uint, de
 		reviewerName = fmt.Sprintf("user#%d", reviewerID)
 	}
 
+	// Resume arguments come from the encrypted payload; a decrypt failure must
+	// never fall back to the redacted preview silently.
+	argsJSON, argsErr := s.executionArgumentsJSON(row)
+	if argsErr != nil {
+		note := fmt.Sprintf(`{"code":"execution_failed","message":"approval arguments could not be decrypted: %v; re-run the tool call to create a new approval"}`, argsErr)
+		if err := s.db.Model(&model.ApprovalRequest{}).
+			Where("id = ? AND status = ?", row.ID, "executing").
+			Updates(map[string]any{
+				"status":      "execution_failed",
+				"result_note": note,
+			}).Error; err != nil {
+			log.Printf("[approval-exec] persist decrypt failure for approval #%d failed: %v", row.ID, err)
+		}
+		s.notifyIMStatusAsync(row.ID, "execution_failed", reviewerName)
+		return s.Get(row.ID)
+	}
 	var args map[string]any
-	_ = json.Unmarshal([]byte(row.ArgumentsJSON), &args)
+	_ = json.Unmarshal([]byte(argsJSON), &args)
 	callReq := gateway.CallRequest{
 		TraceID:     row.TraceID,
 		ApprovalID:  row.ID,

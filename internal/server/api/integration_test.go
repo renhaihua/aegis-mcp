@@ -40,6 +40,13 @@ import (
 func TestPhase0ServerAgentE2EIntegration(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
+	// The integration test simulates distinct caller IPs via XFF; trust all
+	// proxies here. Production default stays fail-closed.
+	if err := audit.SetDefaultTrustedProxies([]string{"0.0.0.0/0", "::/0"}); err != nil {
+		t.Fatalf("set trusted proxies: %v", err)
+	}
+	t.Cleanup(func() { _ = audit.SetDefaultTrustedProxies(nil) })
+
 	// 1. Start live aegis-agent HTTP server in temp dir
 	agentDir := t.TempDir()
 	ag, err := agent.New(&config.AgentConfig{
@@ -254,6 +261,12 @@ func TestPhase0ServerAgentE2EIntegration(t *testing.T) {
 
 func TestPhase1MCPAuthAndTokenGovernanceE2E(t *testing.T) {
 	gin.SetMode(gin.TestMode)
+
+	// This test simulates caller IPs via XFF; trust all proxies here.
+	if err := audit.SetDefaultTrustedProxies([]string{"0.0.0.0/0", "::/0"}); err != nil {
+		t.Fatalf("set trusted proxies: %v", err)
+	}
+	t.Cleanup(func() { _ = audit.SetDefaultTrustedProxies(nil) })
 
 	db, err := database.Init(config.DatabaseSection{Driver: "sqlite", DSN: ":memory:"})
 	if err != nil {

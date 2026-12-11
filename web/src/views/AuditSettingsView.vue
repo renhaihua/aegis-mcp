@@ -154,7 +154,7 @@
               <div>
                 <div class="text-sm font-medium text-slate-200">交互式审批通道（钉钉 / 飞书 / 企业微信）</div>
                 <div class="text-[11px] text-slate-400 mt-0.5">
-                  内网零暴露推荐「控制台深链跳转」模式（需在系统设置填写 Console URL）；具备回调入口时可切换为「平台原生回调」。
+                  内网零暴露推荐「控制台深链跳转」模式（需在系统设置填写 Console URL）；飞书/企微具备回调入口时可切换为「平台原生回调」，钉钉当前仅支持深链/桥接模式。
                 </div>
               </div>
             </div>
@@ -171,7 +171,7 @@
                       v-model:value="settingsForm.im[ch.key].callback_mode"
                       size="tiny"
                       style="width: 170px"
-                      :options="imCallbackModeOptions"
+                      :options="callbackModeOptions(ch.key)"
                     />
                     <n-button
                       size="tiny"
@@ -544,6 +544,14 @@ const imCallbackModeOptions = [
   { label: 'Aegis 签名桥接回调', value: 'aegis_bridge' },
 ]
 
+function callbackModeOptions(chKey: string) {
+  // T0.6 决策（方案 B）：钉钉仅支持深链/桥接审批，平台原生卡片回调暂未开放。
+  if (chKey === 'dingtalk') {
+    return imCallbackModeOptions.filter((o) => o.value !== 'native_callback')
+  }
+  return imCallbackModeOptions
+}
+
 // RBAC state
 const users = ref<any[]>([])
 const roles = ref<any[]>([])
@@ -675,6 +683,11 @@ async function fetchSettings() {
       if (!settingsForm.value.im[ch.key]) {
         settingsForm.value.im[ch.key] = { enabled: false, webhook_url: '', app_key: '', app_secret: '', callback_mode: 'console_link', verification_token: '', encrypt_key: '' }
       } else if (!settingsForm.value.im[ch.key].callback_mode) {
+        settingsForm.value.im[ch.key].callback_mode = 'console_link'
+      }
+      // T0.6 决策（方案 B）：钉钉暂未接入平台原生卡片回调，历史 native_callback
+      // 配置回退为控制台深链，避免展示无法生效的选项值。
+      if (ch.key === 'dingtalk' && settingsForm.value.im[ch.key].callback_mode === 'native_callback') {
         settingsForm.value.im[ch.key].callback_mode = 'console_link'
       }
     }

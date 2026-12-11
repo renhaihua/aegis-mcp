@@ -17,6 +17,8 @@
 - [x] **WP-3.2** 消灭硬编码 `127.0.0.1:8080`，支持 `ServerConfig.PublicURL` / `AEGIS_PUBLIC_URL` / `RuntimeSettings.ConsoleURL`，完善前端登录跳转保留 `redirect` query 与 `?id=&action=` 审批深链弹窗
 - [x] **WP-3.3** 补齐钉钉（含更新签名修复）、飞书（卡片 `action` 按钮）、企微（快捷操作链接 & `template_card`）三端按钮与原生回调验签解密、用户映射（[channels.go](file:///Users/renhaihua/03-IdeaProjects/aegis-mcp/internal/im/channels.go), [native_callback.go](file:///Users/renhaihua/03-IdeaProjects/aegis-mcp/internal/im/native_callback.go), [im_api.go](file:///Users/renhaihua/03-IdeaProjects/aegis-mcp/internal/server/api/im_api.go), [AuditSettingsView.vue](file:///Users/renhaihua/03-IdeaProjects/aegis-mcp/web/src/views/AuditSettingsView.vue)）
 
+> **注（2026-12-11，Phase 5 T0.6 决策·方案 B）**：钉钉原生卡片回调未接入真实租户联调，正式对外话术统一为「**钉钉深链、飞书/企微原生**」；IM 设置页钉钉通道已移除「平台原生卡片回调」选项并回退历史 `native_callback` 配置，原生接入在后续版本评估。
+
 ### WP-4：开源基建与对外话术校准
 - [x] **WP-4.1** 新增根目录 [LICENSE](file:///Users/renhaihua/03-IdeaProjects/aegis-mcp/LICENSE)（Apache-2.0）与 [release.yml](file:///Users/renhaihua/03-IdeaProjects/aegis-mcp/.github/workflows/release.yml)
 - [x] **WP-4.2** 新增 OpenAPI 3.0 接口契约文档 [openapi.yaml](file:///Users/renhaihua/03-IdeaProjects/aegis-mcp/docs/design/openapi.yaml)

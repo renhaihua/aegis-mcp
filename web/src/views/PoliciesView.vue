@@ -421,7 +421,7 @@
 
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { useMessage } from 'naive-ui'
+import { useDialog, useMessage } from 'naive-ui'
 import { apiFetch } from '../api/client'
 
 interface PolicyItem {
@@ -453,6 +453,7 @@ interface PolicyEvalResult {
 }
 
 const message = useMessage()
+const dialog = useDialog()
 const policies = ref<PolicyItem[]>([])
 const loading = ref(false)
 const togglingStatusId = ref<number | null>(null)
@@ -638,13 +639,34 @@ async function openTemplatesModal() {
 }
 
 async function applyTemplate(templateId: string) {
+  // replace_non_builtin 是破坏性操作：二次确认并明示将删除的自定义规则数量，
+  // 防止误点静默清空自定义策略（内置 prod 兜底规则始终保留）。
+  if (templateApplyMode.value === 'replace_non_builtin') {
+    const customCount = policies.value.filter((p) => !p.builtin).length
+    const tplName = templates.value.find((t) => t.id === templateId)?.name || templateId
+    const confirmed = await new Promise<boolean>((resolve) => {
+      dialog.warning({
+        title: '确认替换全部非内置规则？',
+        content: `即将应用模板「${tplName}」，该操作将删除 ${customCount} 条自定义策略规则后写入模板规则。内置 prod 高危审批底线规则始终保留。是否继续？`,
+        positiveText: '确认替换',
+        negativeText: '取消',
+        onPositiveClick: () => resolve(true),
+        onNegativeClick: () => resolve(false),
+        onClose: () => resolve(false),
+      })
+    })
+    if (!confirmed) return
+  }
   applyingTemplateId.value = templateId
   try {
-    await apiFetch('/api/policies/apply-template', {
+    const resp = await apiFetch<{ deleted_non_builtin?: number }>('/api/policies/apply-template', {
       method: 'POST',
       body: JSON.stringify({ template_id: templateId, mode: templateApplyMode.value }),
     })
-    message.success('策略模板已应用并热生效')
+    const deleted = resp?.deleted_non_builtin ?? 0
+    message.success(templateApplyMode.value === 'replace_non_builtin' && deleted > 0
+      ? `策略模板已应用并热生效（已删除 ${deleted} 条自定义规则）`
+      : '策略模板已应用并热生效')
     showTemplatesModal.value = false
     await fetchPolicies()
   } catch (err: any) {

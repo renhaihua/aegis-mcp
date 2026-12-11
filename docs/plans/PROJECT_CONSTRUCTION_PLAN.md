@@ -22,7 +22,7 @@
 | **异步审计与限流** | `internal/audit/`、`internal/limiter/` | ✅ 已完成 | 90% | `TraceID`、`AsyncWriter[T]`、`AuditService` 查询/回放/保留清理；`MemoryLimiter` 与 `RedisLimiter` | 审计日志防篡改哈希链待企业化批次补齐 |
 | **统一 MCP 网关** | `internal/gateway/`、`internal/server/ops_provider.go` | ✅ 已完成 | 90% | Streamable HTTP `/mcp` + SSE `/sse` `/message`；Token SHA-256 鉴权、Scope/Env 校验、熔断、Policy-as-Code（含 `RiskScope` 与 3 套开箱模板，prod 高危/写操作强制人批，只读排障可按策略放行）、`OutputSanitizer`、Upstream Proxy（Streamable HTTP） | 上游真实 SSE 传输、OAuth 2.0、身份透传及私网白名单 UI 归入 Batch 3 |
 | **节点执行器 Agent** | `internal/agent/`、`cmd/agent/main.go` | ✅ 已完成 | 100% | Bearer Token 鉴权 + 全部执行 handler + 命令路径参数校验 | 构建 Runner 容器沙箱归入 Batch 2 |
-| **IM 交互审批与 SSO** | `internal/im/`、`internal/sso/` | ✅ 已完成 | 100% | 钉钉/飞书/企微双模式（内网 `ConsoleURL` 深链跳转 + 平台原生回调验签解密）；`AsyncRunner` 异步恢复执行（`202 Accepted`）；OIDC/飞书/钉钉 SSO | — |
+| **IM 交互审批与 SSO** | `internal/im/`、`internal/sso/` | ✅ 已完成 | 100% | 飞书/企微双模式（内网 `ConsoleURL` 深链跳转 + 平台原生回调验签解密）、钉钉深链模式（原生回调经 T0.6 决策暂不接入）；`AsyncRunner` 异步恢复执行（`202 Accepted`）；OIDC/飞书/钉钉 SSO | — |
 | **Server 业务与 API** | `internal/server/api/`、`internal/server/service/`、`internal/auth/` | ✅ 已完成 | 95% | JWT + RBAC、全模块 REST API、Metrics/DORA 统计与 CSV 导出、Token 轮换宽限期 | `PipelineService` 异步任务化 + 幂等键 + Git 凭据托管归入 Batch 2 |
 | **Web 控制台** | `web/src/` | ✅ 已完成 | 100% | 7 菜单极简架构（含开箱策略模板库、审批深链弹窗与 `executing` 自动轮询、ConsoleURL 与 IM 回调模式设置） | — |
 

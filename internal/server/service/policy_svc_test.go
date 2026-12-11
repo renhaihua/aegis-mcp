@@ -403,9 +403,12 @@ func TestPolicyRiskScopeAndTemplates(t *testing.T) {
 	}
 
 	// Switching to zero_trust_strict replaces non-builtin rules while keeping builtin rule intact.
-	items, err := svc.ApplyTemplate("zero_trust_strict", "replace_non_builtin")
+	items, deleted, err := svc.ApplyTemplate("zero_trust_strict", "replace_non_builtin")
 	if err != nil {
 		t.Fatalf("ApplyTemplate replace_non_builtin: %v", err)
+	}
+	if deleted < 1 {
+		t.Fatalf("expected replace_non_builtin to report deleted custom rules, got %d", deleted)
 	}
 	if len(items) != 2 {
 		t.Fatalf("expected 2 policies (1 builtin + 1 strict), got %d", len(items))

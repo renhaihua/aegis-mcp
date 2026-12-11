@@ -36,6 +36,12 @@ func main() {
 		log.Fatalf("load config failed: %v", err)
 	}
 
+	// Proxy headers (XFF/X-Real-IP) are trusted only from these peers across
+	// MCP auth lockout, audit attribution and REST paths (fail-closed default).
+	if err := audit.SetDefaultTrustedProxies(cfg.Server.TrustedProxies); err != nil {
+		log.Fatalf("invalid server.trusted_proxies: %v", err)
+	}
+
 	// Gin defaults to debug mode, which logs every route and noisy warnings.
 	// Opt in explicitly with AEGIS_DEBUG=1 for local development.
 	if os.Getenv("AEGIS_DEBUG") == "1" || os.Getenv("AEGIS_DEBUG") == "true" {

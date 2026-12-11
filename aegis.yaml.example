@@ -10,6 +10,7 @@ server:
   mcp_port: 9090           # 统一 MCP 网关端口（Streamable HTTP + SSE）
   admin_token: ""          # 留空首次启动自动生成并持久化到数据库
   public_url: ""           # 外部访问地址（如 https://aegis.corp.internal），用于 IM 审批卡片深链（可用 AEGIS_PUBLIC_URL 覆盖）
+  trusted_proxies: []      # 可信反向代理 IP/CIDR（如 ["10.0.0.5","10.0.0.0/8"]）；仅这些对端设置的 X-Forwarded-For/X-Real-IP 被采信（可用 AEGIS_TRUSTED_PROXIES 覆盖）。留空=一律忽略代理头，防伪造 IP 绕过 MCP 鉴权锁定与审计归属
   allow_local_build: false # 服务端本地构建（BuildNodeID=0）默认关闭；生产应使用远程构建 Agent 节点
   upstream_drift_interval_sec: 300 # 上游 MCP 工具指纹漂移巡检周期（秒，<=0 关闭）
 

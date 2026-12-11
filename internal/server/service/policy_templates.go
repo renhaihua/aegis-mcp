@@ -125,10 +125,12 @@ func (s *PolicyService) ListTemplates() []PolicyTemplate {
 
 // ApplyTemplate applies one of the prebuilt policy templates in either "merge"
 // (skip rules with matching names) or "replace_non_builtin" mode. Built-in
-// safety rules are never modified or deleted.
-func (s *PolicyService) ApplyTemplate(templateID, mode string) ([]PolicyView, error) {
+// safety rules are never modified or deleted. It returns the resulting policy
+// list and the number of custom (non-builtin) rules deleted by replace mode so
+// the UI/audit can show the destructive effect of the operation.
+func (s *PolicyService) ApplyTemplate(templateID, mode string) ([]PolicyView, int64, error) {
 	if s == nil || s.db == nil {
-		return nil, errors.New("policy service database not initialized")
+		return nil, 0, errors.New("policy service database not initialized")
 	}
 	templateID = strings.TrimSpace(templateID)
 	var tpl *PolicyTemplate
@@ -139,7 +141,7 @@ func (s *PolicyService) ApplyTemplate(templateID, mode string) ([]PolicyView, er
 		}
 	}
 	if tpl == nil {
-		return nil, fmt.Errorf("policy template %q not found", templateID)
+		return nil, 0, fmt.Errorf("policy template %q not found", templateID)
 	}
 
 	mode = strings.ToLower(strings.TrimSpace(mode))
@@ -147,23 +149,26 @@ func (s *PolicyService) ApplyTemplate(templateID, mode string) ([]PolicyView, er
 		mode = "merge"
 	}
 	if mode != "merge" && mode != "replace_non_builtin" {
-		return nil, fmt.Errorf("invalid apply mode %q (must be merge or replace_non_builtin)", mode)
+		return nil, 0, fmt.Errorf("invalid apply mode %q (must be merge or replace_non_builtin)", mode)
 	}
 
 	rowsToCreate := make([]model.ApprovalPolicy, 0, len(tpl.Rules))
 	for _, r := range tpl.Rules {
 		m, err := buildPolicyModel(r.Name, r.Priority, r.ProviderPattern, r.EnvPattern, r.ToolPattern, r.RiskScope, r.CommandPrefixes, r.TimeWindow, r.Effect, r.DryRun, r.Enabled)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		rowsToCreate = append(rowsToCreate, m)
 	}
 
+	var deletedNonBuiltin int64
 	if err := s.db.Transaction(func(tx *gorm.DB) error {
 		if mode == "replace_non_builtin" {
-			if err := tx.Where("builtin = ?", false).Delete(&model.ApprovalPolicy{}).Error; err != nil {
-				return err
+			res := tx.Where("builtin = ?", false).Delete(&model.ApprovalPolicy{})
+			if res.Error != nil {
+				return res.Error
 			}
+			deletedNonBuiltin = res.RowsAffected
 		}
 		existingNames := map[string]bool{}
 		var existing []model.ApprovalPolicy
@@ -184,13 +189,17 @@ func (s *PolicyService) ApplyTemplate(templateID, mode string) ([]PolicyView, er
 		}
 		return nil
 	}); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	if err := s.Reload(); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return s.List()
+	list, err := s.List()
+	if err != nil {
+		return nil, 0, err
+	}
+	return list, deletedNonBuiltin, nil
 }
 
 // SeedDefaultTemplateIfFirstBoot applies the recommended starter template once
@@ -214,7 +223,7 @@ func (s *PolicyService) SeedDefaultTemplateIfFirstBoot(db *gorm.DB) error {
 		return err
 	}
 	if nonBuiltinCount == 0 {
-		if _, err := s.ApplyTemplate(DefaultPolicyTemplateID, "merge"); err != nil {
+		if _, _, err := s.ApplyTemplate(DefaultPolicyTemplateID, "merge"); err != nil {
 			return err
 		}
 	}
