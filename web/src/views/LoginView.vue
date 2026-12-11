@@ -126,7 +126,12 @@ async function handleLogin() {
     if (resp.user.must_change_pwd) {
       await router.push('/change-password')
     } else {
-      await router.push('/')
+      const redirect = typeof route.query.redirect === 'string' ? route.query.redirect : ''
+      if (redirect.startsWith('/') && !redirect.startsWith('//')) {
+        await router.push(redirect)
+      } else {
+        await router.push('/')
+      }
     }
   } catch (err: any) {
     errorMsg.value = err?.message || '登录失败'

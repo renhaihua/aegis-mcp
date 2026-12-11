@@ -129,6 +129,28 @@ func (h *PolicyHandler) DryRunTest(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"data": res})
 }
 
+func (h *PolicyHandler) ListTemplates(c *gin.Context) {
+	items := h.svc.ListTemplates()
+	c.JSON(http.StatusOK, gin.H{"items": items, "total": len(items)})
+}
+
+func (h *PolicyHandler) ApplyTemplate(c *gin.Context) {
+	var body struct {
+		TemplateID string `json:"template_id"`
+		Mode       string `json:"mode"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body: " + err.Error()})
+		return
+	}
+	items, err := h.svc.ApplyTemplate(body.TemplateID, body.Mode)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"items": items, "total": len(items)})
+}
+
 func writePolicyError(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, service.ErrPolicyNotFound):

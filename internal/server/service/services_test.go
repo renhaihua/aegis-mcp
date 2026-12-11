@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -292,9 +293,16 @@ func TestPipelineServiceListUpdateDeleteHistories(t *testing.T) {
 	if err := repoSvc.Create(repo); err != nil {
 		t.Fatalf("create repo: %v", err)
 	}
-	p := &model.DeployPipeline{Name: "p-one", RepositoryID: repo.ID, Environment: "test", TargetNodeIDsJSON: "[1]"}
+	node := &model.Node{Name: "p-node", Host: "127.0.0.1", Environment: "test", Token: "node-token-0123456789abcdef"}
+	if err := nodeSvc.Create(node); err != nil {
+		t.Fatalf("create node: %v", err)
+	}
+	p := &model.DeployPipeline{Name: "p-one", RepositoryID: repo.ID, TargetNodeIDsJSON: fmt.Sprintf("[%d]", node.ID)}
 	if err := svc.Create(p); err != nil {
 		t.Fatalf("create pipeline: %v", err)
+	}
+	if p.Environment != "test" {
+		t.Fatalf("environment must be derived from target nodes, got %q", p.Environment)
 	}
 
 	list, err := svc.List()
@@ -309,8 +317,12 @@ func TestPipelineServiceListUpdateDeleteHistories(t *testing.T) {
 		t.Fatalf("missing pipeline err = %v", err)
 	}
 
-	updated, err := svc.Update(p.ID, model.DeployPipeline{Environment: "staging", DeployPath: "/opt/app", ArtifactRetention: 3})
-	if err != nil || updated.Environment != "staging" || updated.DeployPath != "/opt/app" || updated.ArtifactRetention != 3 {
+	// A hand-declared environment that contradicts the target nodes is rejected.
+	if _, err := svc.Update(p.ID, model.DeployPipeline{Environment: "staging"}); err == nil {
+		t.Fatal("expected environment mismatch rejection")
+	}
+	updated, err := svc.Update(p.ID, model.DeployPipeline{DeployPath: "/opt/app", ArtifactRetention: 3})
+	if err != nil || updated.Environment != "test" || updated.DeployPath != "/opt/app" || updated.ArtifactRetention != 3 {
 		t.Fatalf("update pipeline: %+v err=%v", updated, err)
 	}
 	if _, err := svc.Update(9999, model.DeployPipeline{}); err != ErrPipelineNotFound {
@@ -751,11 +763,11 @@ func TestUpstreamServiceLifecycleAndRegistration(t *testing.T) {
 	if err != nil || len(listed) != 1 {
 		t.Fatalf("list tools: %+v err=%v", listed, err)
 	}
-	if _, err := svc.UpdateTool(9999, nil, nil); err != ErrUpstreamToolNotFound {
+	if _, err := svc.UpdateTool(9999, nil, nil, "tester", 1); err != ErrUpstreamToolNotFound {
 		t.Fatalf("update missing tool = %v", err)
 	}
 	disabled := false
-	if _, err := svc.UpdateTool(tools[0].ID, &disabled, nil); err != nil {
+	if _, err := svc.UpdateTool(tools[0].ID, &disabled, nil, "tester", 1); err != nil {
 		t.Fatalf("disable tool: %v", err)
 	}
 

@@ -144,6 +144,20 @@ func (s *UserService) GetByUsername(username string) (*model.User, error) {
 	return &user, nil
 }
 
+// GetBySSOIdentity loads a user with Role by external SSO/IM provider identity.
+func (s *UserService) GetBySSOIdentity(provider, subject string) (*model.User, error) {
+	provider = strings.ToLower(strings.TrimSpace(provider))
+	subject = strings.TrimSpace(subject)
+	if provider == "" || subject == "" {
+		return nil, gorm.ErrRecordNotFound
+	}
+	var user model.User
+	if err := s.db.Preload("Role").Where("sso_provider = ? AND sso_subject = ?", provider, subject).First(&user).Error; err != nil {
+		return nil, err
+	}
+	return &user, nil
+}
+
 // ListUsers returns all users with their roles.
 func (s *UserService) ListUsers() ([]model.User, error) {
 	var users []model.User

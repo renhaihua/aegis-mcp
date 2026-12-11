@@ -302,6 +302,22 @@ func (s *TokenService) Delete(id uint) error {
 	return nil
 }
 
+// TokenByID loads the current state of an AgentToken. It implements
+// gateway.TokenLookup so approved calls can be re-verified before execution.
+func (s *TokenService) TokenByID(id uint) (*model.AgentToken, error) {
+	if id == 0 {
+		return nil, ErrTokenNotFound
+	}
+	var tok model.AgentToken
+	if err := s.db.First(&tok, id).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrTokenNotFound
+		}
+		return nil, err
+	}
+	return &tok, nil
+}
+
 // VerifyToken authenticates a raw MCP Agent Token by SHA-256 hash lookup,
 // verifying Enabled and ExpiresAt, and updating LastUsedAt.
 func (s *TokenService) VerifyToken(rawToken string) (*model.AgentToken, error) {

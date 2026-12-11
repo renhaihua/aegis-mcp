@@ -3,6 +3,7 @@ package service
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -10,6 +11,7 @@ import (
 
 	"aegis-mcp/internal/gateway"
 	"aegis-mcp/internal/model"
+	"aegis-mcp/internal/security"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -25,10 +27,13 @@ type SanitizerRule struct {
 
 // IMChannelSettings holds IM approval card channel configuration.
 type IMChannelSettings struct {
-	Enabled    bool   `json:"enabled"`
-	WebhookURL string `json:"webhook_url"`
-	AppKey     string `json:"app_key,omitempty"`
-	AppSecret  string `json:"app_secret,omitempty"`
+	Enabled           bool   `json:"enabled"`
+	WebhookURL        string `json:"webhook_url"`
+	AppKey            string `json:"app_key,omitempty"`
+	AppSecret         string `json:"app_secret,omitempty"`
+	CallbackMode      string `json:"callback_mode,omitempty"` // console_link | native_callback | aegis_bridge
+	VerificationToken string `json:"verification_token,omitempty"`
+	EncryptKey        string `json:"encrypt_key,omitempty"`
 }
 
 // IMSettings groups DingTalk, Feishu, and WeCom approval channels.
@@ -80,6 +85,7 @@ type RuntimeSettings struct {
 	ArtifactRetention int    `json:"artifact_retention"`
 	AuditRetentionDay int    `json:"audit_retention_days"`
 	Timezone          string `json:"timezone"`
+	ConsoleURL        string `json:"console_url"`
 	// BuiltinOpsEnabled is the master switch for the built-in ops provider.
 	// When off, its tools are unregistered from the MCP gateway so an AI agent
 	// cannot call them at all (defence in depth beyond policy denial).
@@ -141,12 +147,61 @@ func ToGatewaySanitizerRules(rules []SanitizerRule) []gateway.SanitizerRuleConfi
 
 // SettingsService manages typed runtime settings persisted in system_configs.
 type SettingsService struct {
-	db *gorm.DB
+	db        *gorm.DB
+	keyRing   *security.KeyRing
+	publicURL string
 }
 
 // NewSettingsService creates a SettingsService.
 func NewSettingsService(db *gorm.DB) *SettingsService {
 	return &SettingsService{db: db}
+}
+
+// SetPublicURL configures the fallback Console URL from server config / env.
+func (s *SettingsService) SetPublicURL(u string) {
+	if s != nil {
+		s.publicURL = normalizeConsoleURL(u)
+	}
+}
+
+// ResolveConsoleURL returns the configured Console URL (runtime setting first,
+// then ServerConfig.PublicURL fallback), or empty string if unconfigured.
+func (s *SettingsService) ResolveConsoleURL(cfg *RuntimeSettings) string {
+	if cfg != nil {
+		if u := normalizeConsoleURL(cfg.ConsoleURL); u != "" {
+			return u
+		}
+	}
+	if s != nil {
+		if u := normalizeConsoleURL(s.publicURL); u != "" {
+			return u
+		}
+	}
+	return ""
+}
+
+func normalizeConsoleURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return ""
+	}
+	return strings.TrimRight(raw, "/")
+}
+
+// NewSettingsServiceWithKeyRing creates a SettingsService with an explicit KeyRing (for tests).
+func NewSettingsServiceWithKeyRing(db *gorm.DB, kr *security.KeyRing) *SettingsService {
+	return &SettingsService{db: db, keyRing: kr}
+}
+
+func (s *SettingsService) resolveKeyRing() (*security.KeyRing, error) {
+	if s.keyRing != nil {
+		return s.keyRing, nil
+	}
+	return security.DefaultKeyRing()
 }
 
 // EnsureDefaults seeds default system_configs entries if missing without overwriting existing values.
@@ -161,6 +216,7 @@ func (s *SettingsService) EnsureDefaults() error {
 		{"artifacts", "retention", strconv.Itoa(defaults.ArtifactRetention)},
 		{"audit", "retention_days", strconv.Itoa(defaults.AuditRetentionDay)},
 		{"system", "timezone", defaults.Timezone},
+		{"system", "console_url", defaults.ConsoleURL},
 		{"system", "builtin_ops_enabled", strconv.FormatBool(defaults.BuiltinOpsEnabled)},
 		{"sanitizer", "rules_json", mustJSON(defaults.SanitizerRules)},
 		{"im", "channels_json", mustJSON(defaults.IM)},
@@ -209,6 +265,8 @@ func (s *SettingsService) Load() (*RuntimeSettings, error) {
 			if v := strings.TrimSpace(r.Value); v != "" {
 				cfg.Timezone = v
 			}
+		case "system.console_url":
+			cfg.ConsoleURL = normalizeConsoleURL(r.Value)
 		case "system.builtin_ops_enabled":
 			if v, err := strconv.ParseBool(strings.TrimSpace(r.Value)); err == nil {
 				cfg.BuiltinOpsEnabled = v
@@ -220,14 +278,16 @@ func (s *SettingsService) Load() (*RuntimeSettings, error) {
 			}
 		case "im.channels_json":
 			var imCfg IMSettings
-			if err := json.Unmarshal([]byte(r.Value), &imCfg); err == nil {
-				cfg.IM = imCfg
+			if err := json.Unmarshal([]byte(r.Value), &imCfg); err != nil {
+				return nil, fmt.Errorf("parse im.channels_json: %w", err)
 			}
+			cfg.IM = imCfg
 		case "sso.providers_json":
 			var ssoCfg SSOSettings
-			if err := json.Unmarshal([]byte(r.Value), &ssoCfg); err == nil {
-				cfg.SSO = ssoCfg
+			if err := json.Unmarshal([]byte(r.Value), &ssoCfg); err != nil {
+				return nil, fmt.Errorf("parse sso.providers_json: %w", err)
 			}
+			cfg.SSO = ssoCfg
 		case "agent_template.security_json":
 			var sec AgentSecurityTemplate
 			if err := json.Unmarshal([]byte(r.Value), &sec); err == nil {
@@ -240,7 +300,11 @@ func (s *SettingsService) Load() (*RuntimeSettings, error) {
 			}
 		}
 	}
-	return &cfg, nil
+	decrypted, err := s.decryptRuntimeSecrets(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &decrypted, nil
 }
 
 // Save validates and upserts all runtime settings.
@@ -260,6 +324,14 @@ func (s *SettingsService) Save(in RuntimeSettings) (*RuntimeSettings, error) {
 	}
 	if _, err := LoadLocation(in.Timezone); err != nil {
 		return nil, err
+	}
+	in.ConsoleURL = strings.TrimSpace(in.ConsoleURL)
+	if in.ConsoleURL != "" {
+		norm := normalizeConsoleURL(in.ConsoleURL)
+		if norm == "" {
+			return nil, fmt.Errorf("invalid console_url %q (must start with http:// or https://)", in.ConsoleURL)
+		}
+		in.ConsoleURL = norm
 	}
 	if in.AgentUpload.MaxSizeMB <= 0 {
 		in.AgentUpload.MaxSizeMB = 200
@@ -281,15 +353,9 @@ func (s *SettingsService) Save(in RuntimeSettings) (*RuntimeSettings, error) {
 
 	// Preserve existing IM and SSO secrets when incoming secret fields are empty.
 	if prev, err := s.Load(); err == nil {
-		if in.IM.DingTalk.AppSecret == "" {
-			in.IM.DingTalk.AppSecret = prev.IM.DingTalk.AppSecret
-		}
-		if in.IM.Feishu.AppSecret == "" {
-			in.IM.Feishu.AppSecret = prev.IM.Feishu.AppSecret
-		}
-		if in.IM.WeCom.AppSecret == "" {
-			in.IM.WeCom.AppSecret = prev.IM.WeCom.AppSecret
-		}
+		preserveIMSecrets(&in.IM.DingTalk, prev.IM.DingTalk)
+		preserveIMSecrets(&in.IM.Feishu, prev.IM.Feishu)
+		preserveIMSecrets(&in.IM.WeCom, prev.IM.WeCom)
 		if in.SSO.OIDC.ClientSecret == "" {
 			in.SSO.OIDC.ClientSecret = prev.SSO.OIDC.ClientSecret
 		}
@@ -301,15 +367,21 @@ func (s *SettingsService) Save(in RuntimeSettings) (*RuntimeSettings, error) {
 		}
 	}
 
+	encrypted, err := s.encryptRuntimeSecrets(in)
+	if err != nil {
+		return nil, err
+	}
+
 	pairs := []model.SystemConfig{
 		{Category: "approval", Key: "ttl_hours", Value: strconv.Itoa(in.ApprovalTTLHours)},
 		{Category: "artifacts", Key: "retention", Value: strconv.Itoa(in.ArtifactRetention)},
 		{Category: "audit", Key: "retention_days", Value: strconv.Itoa(in.AuditRetentionDay)},
 		{Category: "system", Key: "timezone", Value: in.Timezone},
+		{Category: "system", Key: "console_url", Value: in.ConsoleURL},
 		{Category: "system", Key: "builtin_ops_enabled", Value: strconv.FormatBool(in.BuiltinOpsEnabled)},
 		{Category: "sanitizer", Key: "rules_json", Value: mustJSON(in.SanitizerRules)},
-		{Category: "im", Key: "channels_json", Value: mustJSON(in.IM)},
-		{Category: "sso", Key: "providers_json", Value: mustJSON(in.SSO)},
+		{Category: "im", Key: "channels_json", Value: mustJSON(encrypted.IM)},
+		{Category: "sso", Key: "providers_json", Value: mustJSON(encrypted.SSO)},
 		{Category: "agent_template", Key: "security_json", Value: mustJSON(in.AgentSecurity)},
 		{Category: "agent_template", Key: "upload_json", Value: mustJSON(in.AgentUpload)},
 	}
@@ -324,26 +396,216 @@ func (s *SettingsService) Save(in RuntimeSettings) (*RuntimeSettings, error) {
 	return s.Load()
 }
 
+// MigratePlaintextSecrets idempotently encrypts any legacy plaintext IM/SSO
+// secrets already stored in system_configs.
+func (s *SettingsService) MigratePlaintextSecrets() error {
+	kr, err := s.resolveKeyRing()
+	if err != nil {
+		return fmt.Errorf("load keyring for settings migration: %w", err)
+	}
+	var rows []model.SystemConfig
+	if err := s.db.Where("(category = ? AND key = ?) OR (category = ? AND key = ?)", "im", "channels_json", "sso", "providers_json").Find(&rows).Error; err != nil {
+		return fmt.Errorf("query runtime secret configs: %w", err)
+	}
+	for _, row := range rows {
+		switch row.Category + "." + row.Key {
+		case "im.channels_json":
+			var imCfg IMSettings
+			if err := json.Unmarshal([]byte(row.Value), &imCfg); err != nil {
+				return fmt.Errorf("parse im.channels_json for migration: %w", err)
+			}
+			if !hasPlaintextIMSecrets(imCfg) {
+				continue
+			}
+			if err := encryptIMSettings(kr, &imCfg); err != nil {
+				return fmt.Errorf("encrypt im.channels_json: %w", err)
+			}
+			row.Value = mustJSON(imCfg)
+			if err := s.db.Save(&row).Error; err != nil {
+				return fmt.Errorf("save migrated im.channels_json: %w", err)
+			}
+		case "sso.providers_json":
+			var ssoCfg SSOSettings
+			if err := json.Unmarshal([]byte(row.Value), &ssoCfg); err != nil {
+				return fmt.Errorf("parse sso.providers_json for migration: %w", err)
+			}
+			if !hasPlaintextSSOSecrets(ssoCfg) {
+				continue
+			}
+			if err := encryptSSOSettings(kr, &ssoCfg); err != nil {
+				return fmt.Errorf("encrypt sso.providers_json: %w", err)
+			}
+			row.Value = mustJSON(ssoCfg)
+			if err := s.db.Save(&row).Error; err != nil {
+				return fmt.Errorf("save migrated sso.providers_json: %w", err)
+			}
+		}
+	}
+	return nil
+}
+
+func preserveIMSecrets(dst *IMChannelSettings, prev IMChannelSettings) {
+	if dst.AppSecret == "" {
+		dst.AppSecret = prev.AppSecret
+	}
+	if dst.VerificationToken == "" {
+		dst.VerificationToken = prev.VerificationToken
+	}
+	if dst.EncryptKey == "" {
+		dst.EncryptKey = prev.EncryptKey
+	}
+}
+
+func (s *SettingsService) encryptRuntimeSecrets(in RuntimeSettings) (RuntimeSettings, error) {
+	kr, err := s.resolveKeyRing()
+	if err != nil {
+		return RuntimeSettings{}, fmt.Errorf("load keyring: %w", err)
+	}
+	out := in
+	if err := encryptIMSettings(kr, &out.IM); err != nil {
+		return RuntimeSettings{}, err
+	}
+	if err := encryptSSOSettings(kr, &out.SSO); err != nil {
+		return RuntimeSettings{}, err
+	}
+	return out, nil
+}
+
+func (s *SettingsService) decryptRuntimeSecrets(in RuntimeSettings) (RuntimeSettings, error) {
+	kr, err := s.resolveKeyRing()
+	if err != nil {
+		return RuntimeSettings{}, fmt.Errorf("load keyring: %w", err)
+	}
+	out := in
+	if err := decryptIMSettings(kr, &out.IM); err != nil {
+		return RuntimeSettings{}, err
+	}
+	if err := decryptSSOSettings(kr, &out.SSO); err != nil {
+		return RuntimeSettings{}, err
+	}
+	return out, nil
+}
+
+func encryptIMSettings(kr *security.KeyRing, imCfg *IMSettings) error {
+	for _, ch := range []*IMChannelSettings{&imCfg.DingTalk, &imCfg.Feishu, &imCfg.WeCom} {
+		var err error
+		if ch.AppSecret, err = encryptSecretField(kr, ch.AppSecret); err != nil {
+			return err
+		}
+		if ch.VerificationToken, err = encryptSecretField(kr, ch.VerificationToken); err != nil {
+			return err
+		}
+		if ch.EncryptKey, err = encryptSecretField(kr, ch.EncryptKey); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func decryptIMSettings(kr *security.KeyRing, imCfg *IMSettings) error {
+	for _, ch := range []*IMChannelSettings{&imCfg.DingTalk, &imCfg.Feishu, &imCfg.WeCom} {
+		var err error
+		if ch.AppSecret, err = decryptSecretField(kr, ch.AppSecret); err != nil {
+			return fmt.Errorf("decrypt IM app_secret: %w", err)
+		}
+		if ch.VerificationToken, err = decryptSecretField(kr, ch.VerificationToken); err != nil {
+			return fmt.Errorf("decrypt IM verification_token: %w", err)
+		}
+		if ch.EncryptKey, err = decryptSecretField(kr, ch.EncryptKey); err != nil {
+			return fmt.Errorf("decrypt IM encrypt_key: %w", err)
+		}
+	}
+	return nil
+}
+
+func encryptSSOSettings(kr *security.KeyRing, ssoCfg *SSOSettings) error {
+	for _, p := range []*SSOProviderSetting{&ssoCfg.OIDC, &ssoCfg.Feishu, &ssoCfg.DingTalk} {
+		var err error
+		if p.ClientSecret, err = encryptSecretField(kr, p.ClientSecret); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func decryptSSOSettings(kr *security.KeyRing, ssoCfg *SSOSettings) error {
+	for _, p := range []*SSOProviderSetting{&ssoCfg.OIDC, &ssoCfg.Feishu, &ssoCfg.DingTalk} {
+		var err error
+		if p.ClientSecret, err = decryptSecretField(kr, p.ClientSecret); err != nil {
+			return fmt.Errorf("decrypt SSO client_secret: %w", err)
+		}
+	}
+	return nil
+}
+
+func encryptSecretField(kr *security.KeyRing, val string) (string, error) {
+	if strings.TrimSpace(val) == "" || strings.HasPrefix(val, security.EncryptedPrefix) {
+		return val, nil
+	}
+	return kr.EncryptSecret(val)
+}
+
+func decryptSecretField(kr *security.KeyRing, val string) (string, error) {
+	if strings.TrimSpace(val) == "" || !strings.HasPrefix(val, security.EncryptedPrefix) {
+		return val, nil
+	}
+	return kr.DecryptSecret(val)
+}
+
+func isPlaintextSecret(val string) bool {
+	return strings.TrimSpace(val) != "" && !strings.HasPrefix(val, security.EncryptedPrefix)
+}
+
+func hasPlaintextIMSecrets(imCfg IMSettings) bool {
+	for _, ch := range []IMChannelSettings{imCfg.DingTalk, imCfg.Feishu, imCfg.WeCom} {
+		if isPlaintextSecret(ch.AppSecret) || isPlaintextSecret(ch.VerificationToken) || isPlaintextSecret(ch.EncryptKey) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasPlaintextSSOSecrets(ssoCfg SSOSettings) bool {
+	for _, p := range []SSOProviderSetting{ssoCfg.OIDC, ssoCfg.Feishu, ssoCfg.DingTalk} {
+		if isPlaintextSecret(p.ClientSecret) {
+			return true
+		}
+	}
+	return false
+}
+
 // SecretPresence reports which encrypted secret fields are already stored, so
 // the UI can show "已配置" and submit an empty value to keep the existing one.
 type SecretPresence struct {
-	IMDingTalk  bool `json:"im_dingtalk_app_secret"`
-	IMFeishu    bool `json:"im_feishu_app_secret"`
-	IMWeCom     bool `json:"im_wecom_app_secret"`
-	SSOOIDC     bool `json:"sso_oidc_client_secret"`
-	SSOFeishu   bool `json:"sso_feishu_client_secret"`
-	SSODingTalk bool `json:"sso_dingtalk_client_secret"`
+	IMDingTalk       bool `json:"im_dingtalk_app_secret"`
+	IMDingTalkToken  bool `json:"im_dingtalk_verification_token"`
+	IMDingTalkKey    bool `json:"im_dingtalk_encrypt_key"`
+	IMFeishu         bool `json:"im_feishu_app_secret"`
+	IMFeishuToken    bool `json:"im_feishu_verification_token"`
+	IMFeishuKey      bool `json:"im_feishu_encrypt_key"`
+	IMWeCom          bool `json:"im_wecom_app_secret"`
+	IMWeComToken     bool `json:"im_wecom_verification_token"`
+	IMWeComKey       bool `json:"im_wecom_encrypt_key"`
+	SSOOIDC          bool `json:"sso_oidc_client_secret"`
+	SSOFeishu        bool `json:"sso_feishu_client_secret"`
+	SSODingTalk      bool `json:"sso_dingtalk_client_secret"`
 }
 
 // HasSecret derives secret presence from the unredacted settings.
 func (r RuntimeSettings) HasSecret() SecretPresence {
 	return SecretPresence{
-		IMDingTalk:  strings.TrimSpace(r.IM.DingTalk.AppSecret) != "",
-		IMFeishu:    strings.TrimSpace(r.IM.Feishu.AppSecret) != "",
-		IMWeCom:     strings.TrimSpace(r.IM.WeCom.AppSecret) != "",
-		SSOOIDC:     strings.TrimSpace(r.SSO.OIDC.ClientSecret) != "",
-		SSOFeishu:   strings.TrimSpace(r.SSO.Feishu.ClientSecret) != "",
-		SSODingTalk: strings.TrimSpace(r.SSO.DingTalk.ClientSecret) != "",
+		IMDingTalk:      strings.TrimSpace(r.IM.DingTalk.AppSecret) != "",
+		IMDingTalkToken: strings.TrimSpace(r.IM.DingTalk.VerificationToken) != "",
+		IMDingTalkKey:   strings.TrimSpace(r.IM.DingTalk.EncryptKey) != "",
+		IMFeishu:        strings.TrimSpace(r.IM.Feishu.AppSecret) != "",
+		IMFeishuToken:   strings.TrimSpace(r.IM.Feishu.VerificationToken) != "",
+		IMFeishuKey:     strings.TrimSpace(r.IM.Feishu.EncryptKey) != "",
+		IMWeCom:         strings.TrimSpace(r.IM.WeCom.AppSecret) != "",
+		IMWeComToken:    strings.TrimSpace(r.IM.WeCom.VerificationToken) != "",
+		IMWeComKey:      strings.TrimSpace(r.IM.WeCom.EncryptKey) != "",
+		SSOOIDC:         strings.TrimSpace(r.SSO.OIDC.ClientSecret) != "",
+		SSOFeishu:       strings.TrimSpace(r.SSO.Feishu.ClientSecret) != "",
+		SSODingTalk:     strings.TrimSpace(r.SSO.DingTalk.ClientSecret) != "",
 	}
 }
 
@@ -351,8 +613,14 @@ func (r RuntimeSettings) HasSecret() SecretPresence {
 func (r RuntimeSettings) Redacted() RuntimeSettings {
 	out := r
 	out.IM.DingTalk.AppSecret = ""
+	out.IM.DingTalk.VerificationToken = ""
+	out.IM.DingTalk.EncryptKey = ""
 	out.IM.Feishu.AppSecret = ""
+	out.IM.Feishu.VerificationToken = ""
+	out.IM.Feishu.EncryptKey = ""
 	out.IM.WeCom.AppSecret = ""
+	out.IM.WeCom.VerificationToken = ""
+	out.IM.WeCom.EncryptKey = ""
 	out.SSO.OIDC.ClientSecret = ""
 	out.SSO.Feishu.ClientSecret = ""
 	out.SSO.DingTalk.ClientSecret = ""

@@ -81,6 +81,9 @@ func TestApprovalReviewCAS(t *testing.T) {
 	if success != 1 || rejected != goroutines-1 {
 		t.Fatalf("CAS failed: success=%d rejected=%d errors=%v", success, rejected, errs)
 	}
+	if err := approvalSvc.WaitForPendingExecutions(context.Background()); err != nil {
+		t.Fatalf("WaitForPendingExecutions: %v", err)
+	}
 
 	var row model.ApprovalRequest
 	if err := db.First(&row, res.ApprovalID).Error; err != nil {

@@ -862,6 +862,7 @@ func TestPhase1ApprovalReplayAndAuditE2E(t *testing.T) {
 	approvalSvc := service.NewApprovalService(db, gw, settingsSvc)
 	auditSvc := service.NewAuditService(db, settingsSvc)
 	gw.SetApprovalHook(approvalSvc)
+	gw.SetTokenLookup(tokenSvc)
 	gw.RegisterProvider(gatewaytest.NewBuiltinOpsStub())
 
 	router := api.NewRouter(api.RouterDeps{
@@ -987,21 +988,31 @@ func TestPhase1ApprovalReplayAndAuditE2E(t *testing.T) {
 		t.Fatalf("expected pending from approval_status, got %+v", statusRes)
 	}
 
-	// 3. Admin approves via REST -> resumes execution
+	// 3. Admin approves via REST -> returns 202 executing, resumes execution asynchronously
 	reviewRec := doREST(http.MethodPost, fmt.Sprintf("/api/approvals/%d/review", approvalID), adminJWT, map[string]string{
 		"decision": "approved",
 		"note":     "Verified prod change window",
 	})
-	if reviewRec.Code != http.StatusOK {
-		t.Fatalf("approve failed: %d %s", reviewRec.Code, reviewRec.Body.String())
+	if reviewRec.Code != http.StatusAccepted {
+		t.Fatalf("approve failed: expected 202, got %d %s", reviewRec.Code, reviewRec.Body.String())
 	}
 
-	// 4. Agent polls approval_status -> approved with result_note
-	statusRes = callMCP(map[string]any{
-		"jsonrpc": "2.0", "id": 3, "method": "tools/call",
-		"params": map[string]any{"name": "approval_status", "arguments": map[string]any{"approval_id": approvalID}},
-	})
-	statusData, _ = statusRes.Data.(map[string]any)
+	// 4. Agent polls approval_status -> eventually approved with result_note
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		statusRes = callMCP(map[string]any{
+			"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+			"params": map[string]any{"name": "approval_status", "arguments": map[string]any{"approval_id": approvalID}},
+		})
+		statusData, _ = statusRes.Data.(map[string]any)
+		if statusData["status"] != "executing" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("approval %d stayed in executing state too long", approvalID)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 	if statusData["status"] != "approved" || statusData["result_note"] == "" {
 		t.Fatalf("expected approved with result_note, got %+v", statusRes)
 	}
@@ -1088,6 +1099,7 @@ func TestPhase1GoldenLoopAndRollbackE2E(t *testing.T) {
 	approvalSvc := service.NewApprovalService(db, gw, settingsSvc)
 	auditSvc := service.NewAuditService(db, settingsSvc)
 	gw.SetApprovalHook(approvalSvc)
+	gw.SetTokenLookup(tokenSvc)
 	gw.RegisterProvider(server.NewOpsProvider(nodeSvc, repoSvc, pipeSvc, artSvc, ac))
 
 	// Auto-approve test env builtin_ops calls
@@ -1264,6 +1276,7 @@ func TestPhase2UpstreamProxyIMAndPhase3SanitizerMetricsE2E(t *testing.T) {
 	upstreamSvc := service.NewUpstreamService(db, gw, bootRes.JWTSecret)
 	metricsSvc := service.NewMetricsService(db)
 	gw.SetApprovalHook(approvalSvc)
+	gw.SetTokenLookup(tokenSvc)
 
 	// Allow dev k8s__get_pods automatically
 	_, _ = policySvc.Create(service.CreatePolicyRequest{

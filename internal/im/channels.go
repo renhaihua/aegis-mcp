@@ -23,6 +23,11 @@ type ChannelConfig struct {
 	WebhookURL string
 	AppKey     string
 	AppSecret  string
+	// CallbackMode controls interactive card action style:
+	// "console_link" (default), "native_callback", or "aegis_bridge".
+	CallbackMode      string
+	VerificationToken string
+	EncryptKey        string
 	// APIBase overrides the platform OpenAPI base URL (used for card updates
 	// and for tests). Empty means the production endpoint.
 	APIBase string
@@ -198,7 +203,7 @@ func NewDingTalkAdapter(cfg ChannelConfig) *DingTalkAdapter {
 	return &DingTalkAdapter{baseWebhookAdapter: newBaseAdapter("dingtalk", cfg)}
 }
 
-func (d *DingTalkAdapter) SendApprovalCard(ctx context.Context, card ApprovalCard) (string, error) {
+func (d *DingTalkAdapter) signedWebhookURL() string {
 	target := d.cfg.WebhookURL
 	if d.cfg.AppSecret != "" && target != "" {
 		ts := strconv.FormatInt(time.Now().UnixMilli(), 10)
@@ -211,18 +216,37 @@ func (d *DingTalkAdapter) SendApprovalCard(ctx context.Context, card ApprovalCar
 		}
 		target = fmt.Sprintf("%s%stimestamp=%s&sign=%s", target, sep, ts, sign)
 	}
-	payload := map[string]any{
-		"msgtype": "actionCard",
-		"actionCard": map[string]any{
-			"title": fmt.Sprintf("[AegisMCP 审批 #%d] %s:%s (%s)", card.ApprovalID, card.Provider, card.ToolName, card.Environment),
-			"text": fmt.Sprintf("### AegisMCP 高危操作审批 #%d\n- 发起方：%s\n- 工具：`%s:%s`\n- 环境：**%s**\n- 摘要：%s\n- 风险提示：%s",
-				card.ApprovalID, card.ActorName, card.Provider, card.ToolName, card.Environment, card.Summary, card.RiskNotice),
-			"btnOrientation": "1",
-			"btns": []map[string]string{
-				{"title": "批准执行", "actionURL": fmt.Sprintf("%s/approvals?id=%d&action=approve", card.ConsoleURL, card.ApprovalID)},
-				{"title": "驳回", "actionURL": fmt.Sprintf("%s/approvals?id=%d&action=reject", card.ConsoleURL, card.ApprovalID)},
+	return target
+}
+
+func (d *DingTalkAdapter) SendApprovalCard(ctx context.Context, card ApprovalCard) (string, error) {
+	target := d.signedWebhookURL()
+	consoleBase := strings.TrimRight(strings.TrimSpace(card.ConsoleURL), "/")
+	bodyText := fmt.Sprintf("### AegisMCP 高危操作审批 #%d\n- 发起方：%s\n- 工具：`%s:%s`\n- 环境：**%s**\n- 摘要：%s\n- 风险提示：%s",
+		card.ApprovalID, card.ActorName, card.Provider, card.ToolName, card.Environment, card.Summary, card.RiskNotice)
+
+	var payload map[string]any
+	if consoleBase != "" {
+		payload = map[string]any{
+			"msgtype": "actionCard",
+			"actionCard": map[string]any{
+				"title":          fmt.Sprintf("[AegisMCP 审批 #%d] %s:%s (%s)", card.ApprovalID, card.Provider, card.ToolName, card.Environment),
+				"text":           bodyText,
+				"btnOrientation": "1",
+				"btns": []map[string]string{
+					{"title": "批准执行", "actionURL": fmt.Sprintf("%s/approvals?id=%d&action=approve", consoleBase, card.ApprovalID)},
+					{"title": "驳回", "actionURL": fmt.Sprintf("%s/approvals?id=%d&action=reject", consoleBase, card.ApprovalID)},
+				},
 			},
-		},
+		}
+	} else {
+		payload = map[string]any{
+			"msgtype": "markdown",
+			"markdown": map[string]string{
+				"title": fmt.Sprintf("[AegisMCP 审批 #%d] %s:%s (%s)", card.ApprovalID, card.Provider, card.ToolName, card.Environment),
+				"text":  bodyText + "\n\n> 提示：未配置控制台访问地址（Console URL），请管理员在控制台处理此审批。",
+			},
+		}
 	}
 	return d.postWithRetry(ctx, target, payload)
 }
@@ -238,8 +262,25 @@ func (d *DingTalkAdapter) UpdateApprovalStatus(ctx context.Context, _ string, st
 			"text":  fmt.Sprintf("### AegisMCP 审批状态已更新\n- 状态：**%s**\n- 审批人：%s", status, reviewer),
 		},
 	}
-	_, err := d.postWithRetry(ctx, d.cfg.WebhookURL, payload)
+	_, err := d.postWithRetry(ctx, d.signedWebhookURL(), payload)
 	return err
+}
+
+func (d *DingTalkAdapter) SendAlert(ctx context.Context, alert AlertMessage) (string, error) {
+	consoleBase := strings.TrimRight(strings.TrimSpace(alert.ConsoleURL), "/")
+	bodyText := fmt.Sprintf("### %s\n- 级别：**%s**\n- 上游服务：`%s` (%s)\n- 工具：`%s`\n- 摘要：%s\n- 详情：%s",
+		alert.Title, alert.Severity, alert.Provider, alert.Environment, alert.ToolName, alert.Summary, alert.Detail)
+	if consoleBase != "" {
+		bodyText += fmt.Sprintf("\n\n[前往控制台复核](%s/gateway)", consoleBase)
+	}
+	payload := map[string]any{
+		"msgtype": "markdown",
+		"markdown": map[string]string{
+			"title": fmt.Sprintf("[AegisMCP 安全告警] %s", alert.Title),
+			"text":  bodyText,
+		},
+	}
+	return d.postWithRetry(ctx, d.signedWebhookURL(), payload)
 }
 
 // ---- Feishu Adapter ----
@@ -253,6 +294,72 @@ func NewFeishuAdapter(cfg ChannelConfig) *FeishuAdapter {
 }
 
 func (f *FeishuAdapter) SendApprovalCard(ctx context.Context, card ApprovalCard) (string, error) {
+	consoleBase := strings.TrimRight(strings.TrimSpace(card.ConsoleURL), "/")
+	elements := []map[string]any{
+		{
+			"tag": "markdown",
+			"content": fmt.Sprintf("**发起方**：%s\n**工具**：`%s:%s`\n**环境**：%s\n**摘要**：%s\n**风险提示**：%s",
+				card.ActorName, card.Provider, card.ToolName, card.Environment, card.Summary, card.RiskNotice),
+		},
+	}
+
+	if strings.EqualFold(strings.TrimSpace(f.cfg.CallbackMode), "native_callback") {
+		actions := []map[string]any{
+			{
+				"tag":  "button",
+				"text": map[string]string{"tag": "plain_text", "content": "批准执行"},
+				"type": "primary",
+				"value": map[string]any{
+					"approval_id": card.ApprovalID,
+					"decision":    "approved",
+				},
+			},
+			{
+				"tag":  "button",
+				"text": map[string]string{"tag": "plain_text", "content": "驳回"},
+				"type": "danger",
+				"value": map[string]any{
+					"approval_id": card.ApprovalID,
+					"decision":    "rejected",
+				},
+			},
+		}
+		if consoleBase != "" {
+			actions = append(actions, map[string]any{
+				"tag":  "button",
+				"text": map[string]string{"tag": "plain_text", "content": "控制台详情"},
+				"type": "default",
+				"url":  fmt.Sprintf("%s/approvals?id=%d", consoleBase, card.ApprovalID),
+			})
+		}
+		elements = append(elements, map[string]any{"tag": "action", "actions": actions})
+	} else if consoleBase != "" {
+		elements = append(elements, map[string]any{
+			"tag": "action",
+			"actions": []map[string]any{
+				{
+					"tag":  "button",
+					"text": map[string]string{"tag": "plain_text", "content": "批准执行"},
+					"type": "primary",
+					"url":  fmt.Sprintf("%s/approvals?id=%d&action=approve", consoleBase, card.ApprovalID),
+				},
+				{
+					"tag":  "button",
+					"text": map[string]string{"tag": "plain_text", "content": "驳回"},
+					"type": "danger",
+					"url":  fmt.Sprintf("%s/approvals?id=%d&action=reject", consoleBase, card.ApprovalID),
+				},
+			},
+		})
+	} else {
+		elements = append(elements, map[string]any{
+			"tag": "note",
+			"elements": []map[string]string{
+				{"tag": "plain_text", "content": "提示：未配置 Console URL，请登录 AegisMCP 控制台审批。"},
+			},
+		})
+	}
+
 	payload := map[string]any{
 		"msg_type": "interactive",
 		"card": map[string]any{
@@ -263,22 +370,20 @@ func (f *FeishuAdapter) SendApprovalCard(ctx context.Context, card ApprovalCard)
 				},
 				"template": "orange",
 			},
-			"elements": []map[string]any{
-				{
-					"tag": "markdown",
-					"content": fmt.Sprintf("**发起方**：%s\n**工具**：`%s:%s`\n**环境**：%s\n**摘要**：%s",
-						card.ActorName, card.Provider, card.ToolName, card.Environment, card.Summary),
-				},
-			},
+			"elements": elements,
 		},
 	}
+	f.signWebhookPayload(payload)
+	return f.postWithRetry(ctx, f.cfg.WebhookURL, payload)
+}
+
+func (f *FeishuAdapter) signWebhookPayload(payload map[string]any) {
 	if f.cfg.AppSecret != "" {
 		ts := strconv.FormatInt(time.Now().Unix(), 10)
 		mac := hmac.New(sha256.New, []byte(ts+"\n"+f.cfg.AppSecret))
 		payload["timestamp"] = ts
 		payload["sign"] = base64.StdEncoding.EncodeToString(mac.Sum(nil))
 	}
-	return f.postWithRetry(ctx, f.cfg.WebhookURL, payload)
 }
 
 func (f *FeishuAdapter) UpdateApprovalStatus(ctx context.Context, messageID, status, reviewer string) error {
@@ -317,8 +422,52 @@ func (f *FeishuAdapter) UpdateApprovalStatus(ctx context.Context, messageID, sta
 			"text": fmt.Sprintf("[AegisMCP] 审批状态更新：%s（审批人：%s）", status, reviewer),
 		},
 	}
+	f.signWebhookPayload(payload)
 	_, err := f.postWithRetry(ctx, f.cfg.WebhookURL, payload)
 	return err
+}
+
+func (f *FeishuAdapter) SendAlert(ctx context.Context, alert AlertMessage) (string, error) {
+	consoleBase := strings.TrimRight(strings.TrimSpace(alert.ConsoleURL), "/")
+	tpl := "orange"
+	if strings.EqualFold(strings.TrimSpace(alert.Severity), "high") {
+		tpl = "red"
+	}
+	elements := []map[string]any{
+		{
+			"tag": "markdown",
+			"content": fmt.Sprintf("**级别**：%s\n**上游服务**：`%s` (%s)\n**工具**：`%s`\n**摘要**：%s\n**详情**：%s",
+				alert.Severity, alert.Provider, alert.Environment, alert.ToolName, alert.Summary, alert.Detail),
+		},
+	}
+	if consoleBase != "" {
+		elements = append(elements, map[string]any{
+			"tag": "action",
+			"actions": []map[string]any{
+				{
+					"tag":  "button",
+					"text": map[string]string{"tag": "plain_text", "content": "前往控制台复核"},
+					"type": "primary",
+					"url":  fmt.Sprintf("%s/gateway", consoleBase),
+				},
+			},
+		})
+	}
+	payload := map[string]any{
+		"msg_type": "interactive",
+		"card": map[string]any{
+			"header": map[string]any{
+				"title": map[string]string{
+					"tag":     "plain_text",
+					"content": fmt.Sprintf("[AegisMCP 安全告警] %s", alert.Title),
+				},
+				"template": tpl,
+			},
+			"elements": elements,
+		},
+	}
+	f.signWebhookPayload(payload)
+	return f.postWithRetry(ctx, f.cfg.WebhookURL, payload)
 }
 
 func feishuStatusTemplate(status string) string {
@@ -359,11 +508,47 @@ func NewWeComAdapter(cfg ChannelConfig) *WeComAdapter {
 }
 
 func (w *WeComAdapter) SendApprovalCard(ctx context.Context, card ApprovalCard) (string, error) {
+	consoleBase := strings.TrimRight(strings.TrimSpace(card.ConsoleURL), "/")
+	if strings.EqualFold(strings.TrimSpace(w.cfg.CallbackMode), "native_callback") {
+		tplCard := map[string]any{
+			"card_type": "button_interaction",
+			"main_title": map[string]string{
+				"title": fmt.Sprintf("AegisMCP 高危审批 #%d", card.ApprovalID),
+				"desc":  fmt.Sprintf("%s:%s (%s)", card.Provider, card.ToolName, card.Environment),
+			},
+			"sub_title_text": card.RiskNotice,
+			"horizontal_content_list": []map[string]string{
+				{"keyname": "发起方", "value": card.ActorName},
+				{"keyname": "摘要", "value": card.Summary},
+			},
+			"task_id": fmt.Sprintf("aegis_approval_%d_%d", card.ApprovalID, time.Now().UnixNano()),
+			"button_list": []map[string]any{
+				{"text": "批准执行", "style": 1, "key": fmt.Sprintf("approve_%d", card.ApprovalID)},
+				{"text": "驳回", "style": 3, "key": fmt.Sprintf("reject_%d", card.ApprovalID)},
+			},
+		}
+		if consoleBase != "" {
+			tplCard["card_action"] = map[string]any{
+				"type": 1,
+				"url":  fmt.Sprintf("%s/approvals?id=%d", consoleBase, card.ApprovalID),
+			}
+		}
+		return w.postWithRetry(ctx, w.cfg.WebhookURL, map[string]any{
+			"msgtype":       "template_card",
+			"template_card": tplCard,
+		})
+	}
+
+	actionLine := "\n> 提示：未配置 Console URL，请登录 AegisMCP 控制台审批。"
+	if consoleBase != "" {
+		actionLine = fmt.Sprintf("\n> 快捷审批：[批准执行](%s/approvals?id=%d&action=approve) ｜ [驳回](%s/approvals?id=%d&action=reject)",
+			consoleBase, card.ApprovalID, consoleBase, card.ApprovalID)
+	}
 	payload := map[string]any{
 		"msgtype": "markdown",
 		"markdown": map[string]string{
-			"content": fmt.Sprintf("### AegisMCP 审批 #%d\n> 发起方：%s\n> 工具：`%s:%s`\n> 环境：<font color=\"warning\">%s</font>\n> 摘要：%s",
-				card.ApprovalID, card.ActorName, card.Provider, card.ToolName, card.Environment, card.Summary),
+			"content": fmt.Sprintf("### AegisMCP 审批 #%d\n> 发起方：%s\n> 工具：`%s:%s`\n> 环境：<font color=\"warning\">%s</font>\n> 摘要：%s%s",
+				card.ApprovalID, card.ActorName, card.Provider, card.ToolName, card.Environment, card.Summary, actionLine),
 		},
 	}
 	return w.postWithRetry(ctx, w.cfg.WebhookURL, payload)
@@ -385,6 +570,22 @@ func (w *WeComAdapter) UpdateApprovalStatus(ctx context.Context, messageID, stat
 	}
 	_, err := w.postWithRetry(ctx, w.cfg.WebhookURL, payload)
 	return err
+}
+
+func (w *WeComAdapter) SendAlert(ctx context.Context, alert AlertMessage) (string, error) {
+	consoleBase := strings.TrimRight(strings.TrimSpace(alert.ConsoleURL), "/")
+	linkLine := ""
+	if consoleBase != "" {
+		linkLine = fmt.Sprintf("\n> [前往控制台复核](%s/gateway)", consoleBase)
+	}
+	payload := map[string]any{
+		"msgtype": "markdown",
+		"markdown": map[string]string{
+			"content": fmt.Sprintf("### %s\n> 级别：<font color=\"warning\">%s</font>\n> 上游服务：`%s` (%s)\n> 工具：`%s`\n> 摘要：%s\n> 详情：%s%s",
+				alert.Title, alert.Severity, alert.Provider, alert.Environment, alert.ToolName, alert.Summary, alert.Detail, linkLine),
+		},
+	}
+	return w.postWithRetry(ctx, w.cfg.WebhookURL, payload)
 }
 
 // VerifyCallbackSignature verifies HMAC-SHA256 signature on incoming IM callback payloads.

@@ -1,67 +1,68 @@
 # AegisMCP
 
-> **AI Agent 时代的运维与交付安全网关** —— 开箱自带“构建 → 传输 → 重启 → 探活 → 报错日志回传 → 一键回滚”的极速排障闭环，同时统一纳管并治理你的所有 MCP 工具。
+> **面向内网 VM / 物理机团队的 AI 运维交付闭环与轻量 MCP 安全治理网关** —— 开箱自带「构建 → 分片上传 → 重启 → 健康门禁 → 失败报错日志自动回传 → SHA256 校验一键回滚」的极速排障闭环，同时集中纳管外部 Streamable HTTP MCP 工具。
 
 ## 为什么做 AegisMCP？
 
-研发团队接入 Cursor、Claude Code、Qoder、Codex 等 AI Coding Agent 后，面临两个最真实的割裂痛点：
+研发团队在内网 VM / 物理机环境接入 Cursor、Claude Code、Qoder、Codex 等 AI Coding Agent 后，面临两个真实痛点：
 
-1. **个人与测试环境痛点（效率闭环断层）**：写完代码后仍要手工打包、上传 JAR/二进制、重启服务、登录服务器翻日志、复制报错给 AI 分析再改代码，反复折腾。
-2. **团队与生产环境痛点（安全边界失控）**：不敢把服务器 SSH、生产数据库、K8s、GitLab 权限直接交给 AI；缺乏细粒度权限、策略放行、IM 人工审批、调用熔断与事后可回放审计。
+1. **开发与测试环境效率断层**：写完代码后仍要手工打包、上传 JAR/二进制、重启服务、登录服务器翻日志、复制报错给 AI 分析再改代码，反复折腾。
+2. **团队与生产环境安全边界失控**：不敢把服务器 SSH、生产数据库或内网操作权限直接交给 AI；缺乏细粒度权限、策略分级放行、审批控制、调用熔断与事后可回放审计。
 
-**AegisMCP = 路径 A（MCP 安全治理网关）+ 路径 B（开箱即用的内置运维执行器）**：
+**AegisMCP = Built-in Ops Runtime（内置运维闭环）+ Core MCP Gateway（轻量安全治理网关）**：
 
 ```text
   Cursor / Claude Code / Qoder / Codex（AI Coding Agents）
-                        │  MCP Protocol (Unified Endpoint)
+                        │  MCP Protocol (Streamable HTTP / SSE)
                         ▼
 ┌──────────────────────────────────────────────────────────┐
-│           AegisMCP Gateway（核心安全与治理底座）           │
-│  • Auth & Scope：Agent Token 工具级/参数级权限控制         │
+│           AegisMCP Gateway（统一安全与治理底座）           │
+│  • Auth & Scope：Agent Token 工具级/环境级权限控制         │
 │  • Rate & Budget：频率、日预算、最大影响节点数熔断         │
-│  • Policy Engine：Policy-as-Code（测试放行 / 生产强人批）  │
-│  • IM Approval：钉钉 / 飞书 / 企微交互式卡片一键审批       │
-│  • Audit & Replay：全链路 Trace、决策快照、输出脱敏与回放  │
+│  • Policy Engine：开箱策略模板 + 生产高危/写操作强制人批   │
+│  • IM Approval：钉钉 / 飞书 / 企微（内网深链跳转 + 原生回调）│
+│  • Audit & Replay：全链路 Trace、决策快照、输出脱敏与一屏回放 │
 └──────────────┬───────────────────────────┬───────────────┘
                │                           │
                ▼                           ▼
 ┌────────────────────────────┐  ┌──────────────────────────┐
 │  Built-in Ops Runtime      │  │  Upstream MCP Proxy      │
-│  （官方内置运维执行器）      │  │  （纳管任意外部 MCP）     │
-│  • Aegis Agent (VM/物理机) │  │  • K8s MCP               │
-│  • 构建 / 分片上传 / 重启   │  │  • GitLab / GitHub MCP   │
-│  • 健康门禁 + 一键回滚      │  │  • MySQL / PG MCP        │
-│  • 失败自动抓报错日志给 AI  │  │  • Loki / Grafana MCP    │
+│  （开箱内置运维执行器）      │  │  （纳管外部 MCP Server）  │
+│  • Aegis Agent (VM/物理机) │  │  • Streamable HTTP 上游   │
+│  • 构建 / 分片上传 / 重启   │  │  • 加密静态 Headers 托管  │
+│  • 健康门禁 + 一键回滚      │  │  • 私网白名单环境变量控制 │
+│  • 失败自动抓报错日志给 AI  │  │  • SSE/OAuth 规划迭代中   │
 └────────────────────────────┘  └──────────────────────────┘
 ```
 
-## 核心特色
+## 核心能力与当前边界
 
-- **开箱即用的 AI 排障交付闭环**：单二进制部署，内置轻量 `aegis-agent`。AI 触发部署失败或健康检查未通过时，自动截取关键报错日志直接随工具结果返回，让 AI 无需人工拷日志即可自动分析并修复代码。
-- **零侵入纳管任意第三方 MCP**：无需替换企业现有的 K8s、GitLab、Jenkins、数据库，将其对应的 MCP Server 挂载至 AegisMCP，即可统一套上权限、策略、IM 审批、熔断与审计回放能力。
-- **纵深安全防线**：网关层策略与审批 + Agent 端 `PathGuard`（防软链逃逸）、`CommandGuard`（Shell 语义拆解防注入）、`SQLGuard`（防 DDL 与无 WHERE 写操作），内置不可关闭的生产环境强人批兜底规则。
-- **极简可审计**：坚决不做大而全的研发管理全家桶（不自建需求/测试/知识库），全站仅 7 个核心管理模块，代码轻量清晰。
+- **AI 运维排障黄金闭环**：单二进制部署，内置轻量 `aegis-agent`。AI 触发部署失败或健康门禁未通过时，自动截取关键报错日志直接随工具结果返回，让 AI 无需人工拷日志即可自诊断修复；支持 SHA256 校验一键回滚。
+- **开箱即用的分级策略治理**：首次启动自动预置「标准运维自修模式」策略模板（测试环境自修闭环自动放行、全环境只读排障放行），同时以不可覆盖的内置底线强制锁定**生产环境高危/写操作必须人工审批**；支持一键切换保守/沙箱模板与 Dry-Run 测算。
+- **异步审批与双模式 IM 通知**：批准后后台异步执行长任务（规避 HTTP 超时截断），AI 轮询 `approval_status` 获取最终结果；钉钉/飞书/企微卡片同时支持**内网零暴露深链跳转审批**（配置 `Console URL` 即可点开确认）与**平台原生回调验签/解密**。
+- **节点纵深防御与静态加密**：Agent 端配备 `PathGuard`（防软链逃逸）、`CommandGuard`（Shell 语义拆解防注入）、`ValidateCommandPaths`（防止 `cat /etc/hosts` 等命令参数越权绕过）及 `SQLGuard`；JWT Secret、上游凭据与 IM/SSO 密钥均通过 `AEGIS_MASTER_KEY` 加密落库。
+- **轻量单机与离线交付**：默认内置纯 Go SQLite（WAL）与内存限流，支持导出 Linux amd64/arm64 离线安装包；也提供 PostgreSQL / Redis 接入选项（注：多实例间的策略/上游热缓存广播、审计哈希链防篡改及 SSE/OAuth 上游治理将在后续版本演进）。
 
 ## 快速开始
 
 ```bash
 # 方式一：本地单二进制（推荐首次体验）
 cp aegis.yaml.example aegis.yaml
+export AEGIS_MASTER_KEY=$(openssl rand -hex 32)
 make build && ./bin/aegis-server -config aegis.yaml   # Web :8080, MCP :9090
 
 # 方式二：Docker Compose
+cp .env.example .env   # 填入 AEGIS_MASTER_KEY / AEGIS_AGENT_TOKEN / 可选 AEGIS_PUBLIC_URL
 docker compose up -d
 
 # 方式三：离线一键发布包（linux/amd64 + arm64）
-make package VERSION=0.3.0   # 产物在 dist/，含二进制、配置模板、systemd 单元与 install.sh
+make package VERSION=0.4.0   # 产物在 dist/，含二进制、配置模板、systemd 单元与 install.sh
 ```
 
 首次启动会自动创建 `admin` 账号并打印随机初始密码（或读取 `AEGIS_INIT_ADMIN_PASSWORD`），首次登录强制改密。
 
-完整步骤见 [快速体验指南](./docs/deployment/QUICKSTART.md)；Cursor / Claude Code 接入见 [AI Agent 接入指南](./docs/deployment/AI_AGENT_INTEGRATION.md)。
+完整步骤见 [快速体验指南](./docs/deployment/QUICKSTART.md)；Cursor / Claude Code 接入见 [AI Agent 接入指南](./docs/deployment/AI_AGENT_INTEGRATION.md)；管理面接口契约见 [OpenAPI 规范](./docs/design/openapi.yaml)。
 
-## 文档导航
+## 开源协议
 
-- 完整产品需求与愿景（需求类）：[docs/requirements/PRODUCT_VISION_AND_PRD.md](./docs/requirements/PRODUCT_VISION_AND_PRD.md)
-- 现有建设进展与完整项目建设规划（计划类）：[docs/plans/PROJECT_CONSTRUCTION_PLAN.md](./docs/plans/PROJECT_CONSTRUCTION_PLAN.md)
-- 部署与接入（发布部署类）：[docs/deployment/](./docs/deployment/)
+本项目基于 [Apache License 2.0](./LICENSE) 开源。

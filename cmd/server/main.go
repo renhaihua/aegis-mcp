@@ -58,8 +58,12 @@ func main() {
 	}
 
 	settingsSvc := service.NewSettingsService(db)
+	settingsSvc.SetPublicURL(cfg.Server.PublicURL)
 	if err := settingsSvc.EnsureDefaults(); err != nil {
 		log.Fatalf("init default settings failed: %v", err)
+	}
+	if err := settingsSvc.MigratePlaintextSecrets(); err != nil {
+		log.Fatalf("migrate runtime secrets failed: %v", err)
 	}
 
 	auditWriter := audit.NewAsyncWriter(2048, 50, 500*time.Millisecond, func(batch []model.AuditLog) error {
@@ -87,6 +91,9 @@ func main() {
 	}
 	tokenSvc := service.NewTokenService(db, lim)
 	policySvc := service.NewPolicyService(db)
+	if err := policySvc.SeedDefaultTemplateIfFirstBoot(db); err != nil {
+		log.Printf("[aegis-server] seed default policy template warning: %v", err)
+	}
 	gw := gateway.New(lim, auditWriter)
 	gw.SetPolicyEvaluator(policySvc)
 	if rtCfg, err := settingsSvc.Load(); err == nil && len(rtCfg.SanitizerRules) > 0 {
@@ -95,8 +102,11 @@ func main() {
 	approvalSvc := service.NewApprovalService(db, gw, settingsSvc)
 	auditSvc := service.NewAuditService(db, settingsSvc)
 	upstreamSvc := service.NewUpstreamService(db, gw, bootRes.JWTSecret)
+	upstreamSvc.SetAuditWriter(auditWriter)
+	upstreamSvc.SetSettingsService(settingsSvc)
 	metricsSvc := service.NewMetricsService(db)
 	gw.SetApprovalHook(approvalSvc)
+	gw.SetTokenLookup(tokenSvc)
 	opsProvider := server.NewOpsProvider(nodeSvc, repoSvc, pipelineSvc, artifactSvc, agentClient)
 	// Honour the builtin_ops master switch at startup: when disabled the tools
 	// are never mounted, so no policy misconfiguration can expose them.
@@ -155,9 +165,13 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	asyncRunner := service.NewAsyncRunner(ctx, 16, 10*time.Minute)
+	approvalSvc.SetAsyncRunner(asyncRunner)
+
 	approvalSvc.StartExpiryWorker(ctx)
 	auditSvc.StartRetentionWorker(ctx)
 	nodeSvc.StartHeartbeatWorker(ctx, 60*time.Second)
+	upstreamSvc.StartDriftWatcher(ctx, cfg.Server.UpstreamDriftInterval())
 
 	go func() {
 		log.Printf("[aegis-server] Web & REST listening on http://0.0.0.0:%d", cfg.Server.WebPort)
@@ -175,8 +189,9 @@ func main() {
 
 	<-ctx.Done()
 	log.Println("[aegis-server] shutting down gracefully...")
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	_ = webSrv.Shutdown(shutdownCtx)
 	_ = mcpHTTP.Shutdown(shutdownCtx)
+	_ = asyncRunner.Wait(shutdownCtx)
 }

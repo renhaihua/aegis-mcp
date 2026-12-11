@@ -191,8 +191,9 @@ func Bootstrap(db *gorm.DB, cfg *config.ServerConfig) (*BootstrapResult, error) 
 	return res, nil
 }
 
-// EnsureBuiltinProdPolicy guarantees the built-in prod approval rule always exists
-// with Priority=1000000, Builtin=true, Enabled=true, Effect="require_approval".
+// EnsureBuiltinProdPolicy guarantees the built-in prod high-risk approval rule
+// always exists with Priority=1000000, Builtin=true, Enabled=true,
+// RiskScope="high_risk", Effect="require_approval".
 func EnsureBuiltinProdPolicy(db *gorm.DB) error {
 	var policy model.ApprovalPolicy
 	err := db.Where("builtin = ?", true).First(&policy).Error
@@ -204,6 +205,7 @@ func EnsureBuiltinProdPolicy(db *gorm.DB) error {
 			ProviderPattern: "*",
 			EnvPattern:      "prod",
 			ToolPattern:     "*",
+			RiskScope:       "high_risk",
 			Effect:          "require_approval",
 			DryRun:          false,
 			Enabled:         true,
@@ -222,6 +224,7 @@ func EnsureBuiltinProdPolicy(db *gorm.DB) error {
 		policy.ProviderPattern != "*" ||
 		policy.EnvPattern != "prod" ||
 		policy.ToolPattern != "*" ||
+		policy.RiskScope != "high_risk" ||
 		policy.Effect != "require_approval" ||
 		policy.DryRun ||
 		!policy.Enabled
@@ -231,6 +234,7 @@ func EnsureBuiltinProdPolicy(db *gorm.DB) error {
 		policy.ProviderPattern = "*"
 		policy.EnvPattern = "prod"
 		policy.ToolPattern = "*"
+		policy.RiskScope = "high_risk"
 		policy.Effect = "require_approval"
 		policy.DryRun = false
 		policy.Enabled = true

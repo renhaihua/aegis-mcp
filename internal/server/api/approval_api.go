@@ -113,7 +113,11 @@ func (h *ApprovalHandler) Review(c *gin.Context) {
 		}
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"data": item})
+	statusCode := http.StatusOK
+	if item.Status == "executing" {
+		statusCode = http.StatusAccepted
+	}
+	c.JSON(statusCode, gin.H{"data": item})
 }
 
 func (h *ApprovalHandler) Replay(c *gin.Context) {

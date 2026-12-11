@@ -18,13 +18,20 @@ func (p *OpsProvider) ResolveContext(_ context.Context, toolName string, args ma
 	case "pipeline_list", "node_list", "repo_list":
 		return gateway.ResolvedContext{Environment: "global", StrictOverride: true}, nil
 
-	case "pipeline_run", "pipeline_rollback", "pipeline_status", "deploy_history":
+	case "pipeline_run", "pipeline_rollback", "pipeline_status", "pipeline_continue", "deploy_history":
 		pl, err := p.resolvePipeline(args)
 		if err != nil {
 			return gateway.ResolvedContext{}, err
 		}
+		// Recompute from the target node set: the stored pipelines.environment
+		// column is operator-declared metadata and must never be trusted for
+		// scope / prod-approval decisions.
+		env, err := p.pipelineSvc.EffectiveEnvironment(pl)
+		if err != nil {
+			return gateway.ResolvedContext{}, fmt.Errorf("resolve pipeline %d environment: %w", pl.ID, err)
+		}
 		return gateway.ResolvedContext{
-			Environment:     pl.Environment,
+			Environment:     env,
 			TargetNodeCount: countTargetNodes(pl.TargetNodeIDsJSON),
 			StrictOverride:  true,
 		}, nil

@@ -105,13 +105,17 @@
                 <label class="block text-xs text-slate-400 mb-1">平台时区（IANA，如 Asia/Shanghai）</label>
                 <n-input v-model:value="settingsForm.timezone" placeholder="Local" />
               </div>
-              <div class="flex items-center justify-between p-3 rounded-lg bg-slate-950 border border-slate-800">
-                <div>
-                  <div class="text-xs text-slate-200">内置运维工具集 (builtin_ops)</div>
-                  <div class="text-[11px] text-slate-500 mt-0.5">关闭后 MCP 端点不再暴露 14 个内置运维工具</div>
-                </div>
-                <n-switch v-model:value="settingsForm.builtin_ops_enabled" />
+              <div>
+                <label class="block text-xs text-slate-400 mb-1">控制台外部访问地址（Console URL，用于 IM 审批按钮跳转）</label>
+                <n-input v-model:value="settingsForm.console_url" placeholder="https://aegis.corp.internal 或 http://10.0.1.20:8080" />
               </div>
+            </div>
+            <div class="flex items-center justify-between p-3 rounded-lg bg-slate-950 border border-slate-800">
+              <div>
+                <div class="text-xs text-slate-200">内置运维工具集 (builtin_ops)</div>
+                <div class="text-[11px] text-slate-500 mt-0.5">关闭后 MCP 端点不再暴露 14 个内置运维工具</div>
+              </div>
+              <n-switch v-model:value="settingsForm.builtin_ops_enabled" />
             </div>
           </div>
 
@@ -146,7 +150,14 @@
       <n-tab-pane name="im" tab="IM 审批、脱敏与效能">
         <div class="space-y-5 pt-2 max-w-4xl">
           <div v-if="settingsForm" class="p-5 rounded-xl bg-slate-900/70 border border-slate-800 space-y-4">
-            <div class="text-sm font-medium text-slate-200">交互式审批通道（钉钉 / 飞书 / 企业微信）</div>
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div class="text-sm font-medium text-slate-200">交互式审批通道（钉钉 / 飞书 / 企业微信）</div>
+                <div class="text-[11px] text-slate-400 mt-0.5">
+                  内网零暴露推荐「控制台深链跳转」模式（需在系统设置填写 Console URL）；具备回调入口时可切换为「平台原生回调」。
+                </div>
+              </div>
+            </div>
             <div class="grid grid-cols-1 gap-3 text-xs">
               <div
                 v-for="ch in imChannels"
@@ -156,6 +167,12 @@
                 <div class="flex items-center justify-between gap-2">
                   <span class="font-medium text-slate-200">{{ ch.label }}</span>
                   <div class="flex items-center gap-2">
+                    <n-select
+                      v-model:value="settingsForm.im[ch.key].callback_mode"
+                      size="tiny"
+                      style="width: 170px"
+                      :options="imCallbackModeOptions"
+                    />
                     <n-button
                       size="tiny"
                       secondary
@@ -168,8 +185,8 @@
                     <n-switch size="small" v-model:value="settingsForm.im[ch.key].enabled" />
                   </div>
                 </div>
-                <div v-if="hasSecret[`im_${ch.key}_app_secret`]" class="text-[11px] text-emerald-400">
-                  已配置 AppSecret（出于安全不回显，留空即保持不变）
+                <div v-if="hasSecret[`im_${ch.key}_app_secret`] || hasSecret[`im_${ch.key}_verification_token`] || hasSecret[`im_${ch.key}_encrypt_key`]" class="text-[11px] text-emerald-400">
+                  已配置加密凭据（出于安全不回显，留空即保持不变）
                 </div>
                 <n-input
                   v-model:value="settingsForm.im[ch.key].webhook_url"
@@ -180,14 +197,28 @@
                   <n-input
                     v-model:value="settingsForm.im[ch.key].app_key"
                     size="small"
-                    placeholder="AppKey（可选）"
+                    placeholder="AppKey / AppID（可选）"
                   />
                   <n-input
                     v-model:value="settingsForm.im[ch.key].app_secret"
                     size="small"
                     type="password"
                     show-password-on="click"
-                    placeholder="AppSecret / 回调验签密钥（留空保持不变）"
+                    placeholder="AppSecret / 机器人加签密钥（留空不变）"
+                  />
+                  <n-input
+                    v-model:value="settingsForm.im[ch.key].verification_token"
+                    size="small"
+                    type="password"
+                    show-password-on="click"
+                    placeholder="Verification Token（原生回调可选，留空不变）"
+                  />
+                  <n-input
+                    v-model:value="settingsForm.im[ch.key].encrypt_key"
+                    size="small"
+                    type="password"
+                    show-password-on="click"
+                    placeholder="Encrypt Key / EncodingAESKey（可选，留空不变）"
                   />
                 </div>
               </div>
@@ -487,6 +518,9 @@ const decisionOptions = [
   { label: 'approved_executed', value: 'approved_executed' },
   { label: 'denied', value: 'denied' },
   { label: 'rate_limited', value: 'rate_limited' },
+  { label: 'drifted', value: 'drifted' },
+  { label: 'pin_approved', value: 'pin_approved' },
+  { label: 'pin_rejected', value: 'pin_rejected' },
 ]
 
 // Settings state
@@ -502,6 +536,12 @@ const imChannels = [
   { key: 'feishu', label: '飞书交互卡片 (Feishu)', short: 'Feishu' },
   { key: 'dingtalk', label: '钉钉互动卡片 (DingTalk)', short: 'DingTalk' },
   { key: 'wecom', label: '企业微信模板卡片 (WeCom)', short: 'WeCom' },
+]
+
+const imCallbackModeOptions = [
+  { label: '控制台深链跳转（推荐内网）', value: 'console_link' },
+  { label: '平台原生卡片回调', value: 'native_callback' },
+  { label: 'Aegis 签名桥接回调', value: 'aegis_bridge' },
 ]
 
 // RBAC state
@@ -623,6 +663,7 @@ async function fetchSettings() {
     settingsForm.value = resp.data
     hasSecret.value = resp.has_secret || {}
     if (settingsForm.value.timezone === undefined) settingsForm.value.timezone = 'Local'
+    if (settingsForm.value.console_url === undefined) settingsForm.value.console_url = ''
     if (settingsForm.value.builtin_ops_enabled === undefined) settingsForm.value.builtin_ops_enabled = true
     if (!settingsForm.value.sso) {
       settingsForm.value.sso = {}
@@ -632,7 +673,9 @@ async function fetchSettings() {
     }
     for (const ch of imChannels) {
       if (!settingsForm.value.im[ch.key]) {
-        settingsForm.value.im[ch.key] = { enabled: false, webhook_url: '', app_key: '', app_secret: '' }
+        settingsForm.value.im[ch.key] = { enabled: false, webhook_url: '', app_key: '', app_secret: '', callback_mode: 'console_link', verification_token: '', encrypt_key: '' }
+      } else if (!settingsForm.value.im[ch.key].callback_mode) {
+        settingsForm.value.im[ch.key].callback_mode = 'console_link'
       }
     }
     if (!Array.isArray(settingsForm.value.sanitizer_rules)) {
@@ -701,6 +744,7 @@ async function testIMPush(channel: string) {
         webhook_url: chCfg.webhook_url,
         app_key: chCfg.app_key,
         app_secret: chCfg.app_secret,
+        callback_mode: chCfg.callback_mode,
       }),
     })
     message.success(`${channel} 测试审批卡片推送成功`)

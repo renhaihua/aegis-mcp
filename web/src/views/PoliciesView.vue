@@ -7,10 +7,13 @@
         <p class="text-xs text-slate-400 mt-0.5">
           基于内存热更新缓存（评估延迟 &lt; 10ms），按 <span class="text-rose-300 font-medium">deny</span> &gt;
           <span class="text-amber-300 font-medium">require_approval</span> &gt;
-          <span class="text-emerald-300 font-medium">auto_approve</span> 优先级决策；未命中默认人工审批，生产强制人工审批规则永久锁定不可覆盖。
+          <span class="text-emerald-300 font-medium">auto_approve</span> 优先级决策；未命中默认人工审批，生产高危/写操作人工审批规则永久锁定不可覆盖。
         </p>
       </div>
       <div class="flex items-center gap-2 shrink-0">
+        <n-button size="small" secondary @click="openTemplatesModal">
+          策略模板库
+        </n-button>
         <n-button size="small" secondary type="info" @click="openSimulator">
           策略模拟测算 (Dry-Run)
         </n-button>
@@ -42,8 +45,8 @@
           <span class="text-xs text-amber-300">生产安全底线</span>
           <n-tag size="tiny" type="warning" :bordered="false">已锁定</n-tag>
         </div>
-        <div class="mt-1.5 text-sm font-semibold text-slate-100">prod 写操作强制人工审批</div>
-        <div class="mt-1 text-xs text-slate-500">内置优先级 1,000,000 · 不可删除/覆盖</div>
+        <div class="mt-1.5 text-sm font-semibold text-slate-100">prod 高危/写操作强制人工审批</div>
+        <div class="mt-1 text-xs text-slate-500">内置优先级 1,000,000 · 只读排障可按策略放行</div>
       </div>
     </div>
 
@@ -61,6 +64,7 @@
               <th class="px-3 py-2.5 font-medium whitespace-nowrap">优先级</th>
               <th class="px-3 py-2.5 font-medium">策略名称</th>
               <th class="px-3 py-2.5 font-medium whitespace-nowrap">匹配维度</th>
+              <th class="px-3 py-2.5 font-medium whitespace-nowrap">风险范围</th>
               <th class="px-3 py-2.5 font-medium whitespace-nowrap">命令 / 时间窗</th>
               <th class="px-3 py-2.5 font-medium whitespace-nowrap">决策效果</th>
               <th class="px-3 py-2.5 font-medium whitespace-nowrap">Dry-Run</th>
@@ -106,6 +110,11 @@
                     {{ p.tool_pattern || '*' }}
                   </span>
                 </div>
+              </td>
+              <td class="px-3 py-2.5 whitespace-nowrap">
+                <n-tag size="tiny" :bordered="false" :type="riskScopeTagType(p.risk_scope)">
+                  {{ riskScopeLabel(p.risk_scope) }}
+                </n-tag>
               </td>
               <td class="px-3 py-2.5 text-xs">
                 <div class="space-y-0.5">
@@ -213,14 +222,18 @@
           </div>
         </div>
 
-        <div class="grid grid-cols-2 gap-3">
+        <div class="grid grid-cols-3 gap-3">
+          <div>
+            <label class="block text-xs text-slate-300 mb-1">风险范围</label>
+            <n-select v-model:value="form.risk_scope" :options="riskScopeOptions" />
+          </div>
           <div>
             <label class="block text-xs text-slate-300 mb-1">决策效果 <span class="text-rose-400">*</span></label>
             <n-select v-model:value="form.effect" :options="effectOptions" />
           </div>
           <div>
-            <label class="block text-xs text-slate-300 mb-1">生效时间窗（可选，支持跨夜如 22:00-06:00）</label>
-            <n-input v-model:value="form.time_window" placeholder="例如 09:00-18:00（留空全天生效）" />
+            <label class="block text-xs text-slate-300 mb-1">生效时间窗（可选）</label>
+            <n-input v-model:value="form.time_window" placeholder="09:00-18:00" />
           </div>
         </div>
 
@@ -249,6 +262,45 @@
       </template>
     </n-modal>
 
+    <!-- 策略模板库 Modal -->
+    <n-modal v-model:show="showTemplatesModal" preset="card" title="开箱策略模板库" style="width: 680px">
+      <div class="space-y-4 text-xs">
+        <div class="flex items-center justify-between gap-3 p-3 rounded-lg bg-slate-900 border border-slate-800">
+          <span class="text-slate-300">应用方式（始终保留内置 prod 高危审批底线规则）</span>
+          <n-select v-model:value="templateApplyMode" size="small" style="width: 210px" :options="templateModeOptions" />
+        </div>
+        <div v-if="loadingTemplates" class="py-8 text-center text-slate-400">正在加载策略模板...</div>
+        <div v-else class="space-y-3">
+          <div
+            v-for="tpl in templates"
+            :key="tpl.id"
+            class="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-2.5"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center gap-2">
+                <span class="text-sm font-medium text-slate-100">{{ tpl.name }}</span>
+                <n-tag v-if="tpl.recommended" size="tiny" type="success" :bordered="false">推荐</n-tag>
+              </div>
+              <n-button size="tiny" type="primary" :loading="applyingTemplateId === tpl.id" @click="applyTemplate(tpl.id)">
+                一键应用
+              </n-button>
+            </div>
+            <p class="text-slate-400 leading-relaxed">{{ tpl.description }}</p>
+            <div class="space-y-1">
+              <div v-for="(r, idx) in tpl.rules" :key="idx" class="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded bg-slate-900/80 border border-slate-800/80">
+                <span class="text-slate-200 truncate">{{ r.name }}</span>
+                <div class="flex items-center gap-1.5 shrink-0 font-mono text-[11px]">
+                  <span class="text-sky-300">{{ r.provider_pattern }}/{{ r.env_pattern }}/{{ r.tool_pattern }}</span>
+                  <n-tag size="tiny" :bordered="false" :type="riskScopeTagType(r.risk_scope)">{{ riskScopeLabel(r.risk_scope) }}</n-tag>
+                  <n-tag size="tiny" :bordered="false" :type="effectTagType(r.effect)">{{ effectLabel(r.effect) }}</n-tag>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </n-modal>
+
     <!-- 策略模拟测算 (Dry-Run Simulator) 抽屉 -->
     <n-drawer v-model:show="showSimulator" :width="540" placement="right">
       <n-drawer-content title="策略模拟测算 (Dry-Run Simulator)" closable>
@@ -268,14 +320,18 @@
             </div>
           </div>
 
-          <div class="grid grid-cols-2 gap-3">
+          <div class="grid grid-cols-3 gap-3">
             <div>
               <label class="block text-xs text-slate-300 mb-1">工具名称</label>
               <n-select v-model:value="simForm.tool_name" :options="toolOptions" filterable tag />
             </div>
             <div>
-              <label class="block text-xs text-slate-300 mb-1">模拟时间（可选 HH:MM）</label>
-              <n-input v-model:value="simForm.eval_time" placeholder="留空使用当前时间，如 10:30" />
+              <label class="block text-xs text-slate-300 mb-1">工具风险属性</label>
+              <n-select v-model:value="simForm.high_risk" :options="simRiskOptions" />
+            </div>
+            <div>
+              <label class="block text-xs text-slate-300 mb-1">模拟时间（可选）</label>
+              <n-input v-model:value="simForm.eval_time" placeholder="如 10:30" />
             </div>
           </div>
 
@@ -376,6 +432,7 @@ interface PolicyItem {
   provider_pattern: string
   env_pattern: string
   tool_pattern: string
+  risk_scope?: string
   command_prefixes: string[]
   time_window: string
   effect: 'deny' | 'require_approval' | 'auto_approve'
@@ -410,12 +467,19 @@ const form = ref({
   provider_pattern: 'builtin_ops',
   env_pattern: 'dev,test',
   tool_pattern: 'search_*',
+  risk_scope: '*',
   command_prefixes: [] as string[],
   time_window: '',
   effect: 'auto_approve' as 'deny' | 'require_approval' | 'auto_approve',
   dry_run: false,
   enabled: true,
 })
+
+const showTemplatesModal = ref(false)
+const loadingTemplates = ref(false)
+const templates = ref<any[]>([])
+const templateApplyMode = ref<'merge' | 'replace_non_builtin'>('merge')
+const applyingTemplateId = ref<string | null>(null)
 
 const showSimulator = ref(false)
 const simulating = ref(false)
@@ -424,10 +488,27 @@ const simForm = ref({
   provider: 'builtin_ops',
   environment: 'dev',
   tool_name: 'search_logs',
+  high_risk: false,
   command: '',
   arguments: '',
   eval_time: '',
 })
+
+const riskScopeOptions = [
+  { label: '全部工具 (*)', value: '*' },
+  { label: '仅只读工具 (read_only)', value: 'read_only' },
+  { label: '仅高危/写操作 (high_risk)', value: 'high_risk' },
+]
+
+const simRiskOptions = [
+  { label: '只读查询 (read_only)', value: false },
+  { label: '高危/写操作 (high_risk)', value: true },
+]
+
+const templateModeOptions = [
+  { label: '合并追加（保留现有规则）', value: 'merge' },
+  { label: '替换全部非内置规则', value: 'replace_non_builtin' },
+]
 
 const effectOptions = [
   { label: 'auto_approve（自动放行）', value: 'auto_approve' },
@@ -461,6 +542,18 @@ const enabledCount = computed(() => policies.value.filter((p) => p.enabled).leng
 const autoApproveCount = computed(() => policies.value.filter((p) => p.enabled && p.effect === 'auto_approve').length)
 const denyCount = computed(() => policies.value.filter((p) => p.enabled && p.effect === 'deny').length)
 const dryRunCount = computed(() => policies.value.filter((p) => p.enabled && p.dry_run).length)
+
+function riskScopeLabel(scope?: string) {
+  if (scope === 'read_only') return '只读'
+  if (scope === 'high_risk') return '高危/写'
+  return '全部'
+}
+
+function riskScopeTagType(scope?: string) {
+  if (scope === 'read_only') return 'info'
+  if (scope === 'high_risk') return 'warning'
+  return 'default'
+}
 
 function effectTagType(effect: string) {
   if (effect === 'auto_approve') return 'success'
@@ -501,6 +594,7 @@ function openCreateModal() {
     provider_pattern: 'builtin_ops',
     env_pattern: 'dev,test',
     tool_pattern: 'search_*',
+    risk_scope: '*',
     command_prefixes: [],
     time_window: '',
     effect: 'auto_approve',
@@ -519,6 +613,7 @@ function openEditModal(p: PolicyItem) {
     provider_pattern: p.provider_pattern || '*',
     env_pattern: p.env_pattern || '*',
     tool_pattern: p.tool_pattern || '*',
+    risk_scope: p.risk_scope || '*',
     command_prefixes: [...(p.command_prefixes || [])],
     time_window: p.time_window || '',
     effect: p.effect,
@@ -526,6 +621,37 @@ function openEditModal(p: PolicyItem) {
     enabled: p.enabled,
   }
   showFormModal.value = true
+}
+
+async function openTemplatesModal() {
+  showTemplatesModal.value = true
+  if (templates.value.length > 0) return
+  loadingTemplates.value = true
+  try {
+    const resp = await apiFetch<{ items: any[] }>('/api/policies/templates')
+    templates.value = resp.items || []
+  } catch (err: any) {
+    message.error(err?.message || '加载策略模板失败')
+  } finally {
+    loadingTemplates.value = false
+  }
+}
+
+async function applyTemplate(templateId: string) {
+  applyingTemplateId.value = templateId
+  try {
+    await apiFetch('/api/policies/apply-template', {
+      method: 'POST',
+      body: JSON.stringify({ template_id: templateId, mode: templateApplyMode.value }),
+    })
+    message.success('策略模板已应用并热生效')
+    showTemplatesModal.value = false
+    await fetchPolicies()
+  } catch (err: any) {
+    message.error(err?.message || '应用策略模板失败')
+  } finally {
+    applyingTemplateId.value = null
+  }
 }
 
 async function handleSubmit() {
@@ -541,6 +667,7 @@ async function handleSubmit() {
       provider_pattern: form.value.provider_pattern.trim() || '*',
       env_pattern: form.value.env_pattern.trim() || '*',
       tool_pattern: form.value.tool_pattern.trim() || '*',
+      risk_scope: form.value.risk_scope || '*',
       command_prefixes: form.value.command_prefixes,
       time_window: form.value.time_window.trim(),
       effect: form.value.effect,
@@ -653,6 +780,7 @@ async function runSimulation() {
         provider: simForm.value.provider.trim() || 'builtin_ops',
         environment: simForm.value.environment.trim() || 'dev',
         tool_name: simForm.value.tool_name.trim() || 'search_logs',
+        high_risk: simForm.value.high_risk,
         command: simForm.value.command.trim(),
         arguments: args,
         eval_time: simForm.value.eval_time.trim(),

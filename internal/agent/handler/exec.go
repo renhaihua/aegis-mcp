@@ -82,6 +82,10 @@ func (h *ExecHandler) HandleExec(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "command rejected: %v", err)
 		return
 	}
+	if err := security.ValidateCommandPaths(argv, req.WorkDir, h.pathGuard); err != nil {
+		writeError(w, http.StatusForbidden, "command path validation failed: %v", err)
+		return
+	}
 	cmd := exec.Command(argv[0], argv[1:]...)
 	if req.WorkDir != "" {
 		cmd.Dir = req.WorkDir

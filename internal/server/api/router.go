@@ -93,11 +93,11 @@ func NewRouter(deps RouterDeps) *gin.Engine {
 	}
 	var opsH *OpsHandler
 	if deps.RepoSvc != nil && deps.PipelineSvc != nil && deps.ArtifactSvc != nil {
-		opsH = NewOpsHandler(deps.RepoSvc, deps.PipelineSvc, deps.ArtifactSvc, deps.UserSvc)
+		opsH = NewOpsHandler(deps.RepoSvc, deps.PipelineSvc, deps.ArtifactSvc, deps.UserSvc, deps.Gateway)
 	}
 	var upstreamH *UpstreamHandler
 	if deps.UpstreamSvc != nil {
-		upstreamH = NewUpstreamHandler(deps.UpstreamSvc)
+		upstreamH = NewUpstreamHandler(deps.UpstreamSvc, deps.UserSvc)
 	}
 	var imH *IMCallbackHandler
 	if deps.SettingsSvc != nil && deps.UserSvc != nil && deps.ApprovalSvc != nil {
@@ -129,6 +129,7 @@ func NewRouter(deps RouterDeps) *gin.Engine {
 			apiGroup.GET("/auth/sso/token", ssoH.ExchangeTokens)
 		}
 		if imH != nil {
+			apiGroup.GET("/im/callback/:channel", imH.HandleChallenge)
 			apiGroup.POST("/im/callback/:channel", imH.HandleCallback)
 		}
 
@@ -200,6 +201,8 @@ func NewRouter(deps RouterDeps) *gin.Engine {
 					up.POST("/:id/sync", middleware.RequirePermission(deps.UserSvc, "gateway:write"), upstreamH.Sync)
 					up.GET("/:id/tools", middleware.RequirePermission(deps.UserSvc, "gateway:read"), upstreamH.ListTools)
 					up.PATCH("/tools/:id", middleware.RequirePermission(deps.UserSvc, "gateway:write"), upstreamH.PatchTool)
+					up.POST("/tools/:id/approve-pin", middleware.RequirePermission(deps.UserSvc, "gateway:write"), upstreamH.ApproveToolPin)
+					up.POST("/tools/:id/reject-pin", middleware.RequirePermission(deps.UserSvc, "gateway:write"), upstreamH.RejectToolPin)
 				}
 			} else {
 				protected.GET("/upstream-servers", middleware.RequirePermission(deps.UserSvc, "gateway:read"), emptyList)
@@ -274,6 +277,8 @@ func NewRouter(deps RouterDeps) *gin.Engine {
 				policies := protected.Group("/policies")
 				{
 					policies.GET("", middleware.RequirePermission(deps.UserSvc, "policy:read"), policyH.List)
+					policies.GET("/templates", middleware.RequirePermission(deps.UserSvc, "policy:read"), policyH.ListTemplates)
+					policies.POST("/apply-template", middleware.RequirePermission(deps.UserSvc, "policy:write"), policyH.ApplyTemplate)
 					policies.POST("", middleware.RequirePermission(deps.UserSvc, "policy:write"), policyH.Create)
 					policies.PUT("/:id", middleware.RequirePermission(deps.UserSvc, "policy:write"), policyH.Update)
 					policies.PATCH("/:id/status", middleware.RequirePermission(deps.UserSvc, "policy:write"), policyH.SetStatus)

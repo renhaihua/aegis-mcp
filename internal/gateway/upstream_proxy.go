@@ -265,41 +265,54 @@ func (c *UpstreamMCPClient) CallTool(ctx context.Context, endpoint string, heade
 
 // UpstreamProxyProvider exposes a registered external MCP Server as a governed gateway.Provider.
 type UpstreamProxyProvider struct {
-	serverName  string
-	endpoint    string
-	environment string
-	headers     map[string]string
-	tools       []model.UpstreamMCPTool
-	client      *UpstreamMCPClient
+	serverName    string
+	endpoint      string
+	environment   string
+	headers       map[string]string
+	tools         []model.UpstreamMCPTool
+	approvedTools map[string]model.UpstreamMCPTool
+	client        *UpstreamMCPClient
 }
 
 func NewUpstreamProxyProvider(srv model.UpstreamMCPServer, decryptedHeaders map[string]string, tools []model.UpstreamMCPTool) *UpstreamProxyProvider {
+	approved := make(map[string]model.UpstreamMCPTool, len(tools))
+	for _, t := range tools {
+		if IsToolPinApproved(t) {
+			approved[t.FullName] = t
+		}
+	}
 	return &UpstreamProxyProvider{
-		serverName:  srv.Name,
-		endpoint:    srv.Endpoint,
-		environment: srv.Environment,
-		headers:     decryptedHeaders,
-		tools:       tools,
-		client:      NewUpstreamMCPClient(),
+		serverName:    srv.Name,
+		endpoint:      srv.Endpoint,
+		environment:   srv.Environment,
+		headers:       decryptedHeaders,
+		tools:         tools,
+		approvedTools: approved,
+		client:        NewUpstreamMCPClient(),
 	}
 }
 
 func (p *UpstreamProxyProvider) Name() string { return p.serverName }
 
+// FixedEnvironment implements FixedEnvProvider for tools/list environment filtering.
+func (p *UpstreamProxyProvider) FixedEnvironment() string {
+	env := strings.TrimSpace(p.environment)
+	if env == "" {
+		return "global"
+	}
+	return env
+}
+
 // ResolveContext forces the upstream server's configured environment so a
 // client cannot declare a weaker environment for a production upstream.
 func (p *UpstreamProxyProvider) ResolveContext(_ context.Context, _ string, _ map[string]any) (ResolvedContext, error) {
-	env := p.environment
-	if env == "" {
-		env = "global"
-	}
-	return ResolvedContext{Environment: env, TargetNodeCount: 1, StrictOverride: true}, nil
+	return ResolvedContext{Environment: p.FixedEnvironment(), TargetNodeCount: 1, StrictOverride: true}, nil
 }
 
 func (p *UpstreamProxyProvider) Tools() []ToolSpec {
 	specs := make([]ToolSpec, 0, len(p.tools))
 	for _, t := range p.tools {
-		if !t.Enabled {
+		if !IsToolPinApproved(t) {
 			continue
 		}
 		specs = append(specs, ToolSpec{
@@ -314,11 +327,18 @@ func (p *UpstreamProxyProvider) Tools() []ToolSpec {
 }
 
 func (p *UpstreamProxyProvider) Invoke(ctx context.Context, req CallRequest) (CallResult, error) {
-	orig := req.ToolName
+	fullName := req.ToolName
 	prefix := p.serverName + "__"
-	if strings.HasPrefix(orig, prefix) {
-		orig = strings.TrimPrefix(orig, prefix)
+	if !strings.HasPrefix(fullName, prefix) {
+		fullName = prefix + fullName
 	}
+	if _, ok := p.approvedTools[fullName]; !ok {
+		return CallResult{
+			Code:    "denied",
+			Message: fmt.Sprintf("upstream tool %q is disabled, drifted, or not pin-approved", req.ToolName),
+		}, nil
+	}
+	orig := strings.TrimPrefix(fullName, prefix)
 	res, err := p.client.CallTool(ctx, p.endpoint, p.headers, orig, req.Arguments)
 	if err != nil {
 		return CallResult{}, err

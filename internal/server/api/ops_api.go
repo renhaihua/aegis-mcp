@@ -6,7 +6,10 @@ import (
 	"strconv"
 	"strings"
 
+	"aegis-mcp/internal/audit"
+	"aegis-mcp/internal/gateway"
 	"aegis-mcp/internal/model"
+	"aegis-mcp/internal/server"
 	"aegis-mcp/internal/server/api/middleware"
 	"aegis-mcp/internal/server/service"
 
@@ -19,14 +22,16 @@ type OpsHandler struct {
 	pipelineSvc *service.PipelineService
 	artifactSvc *service.ArtifactService
 	userSvc     *service.UserService
+	executor    *server.OpsExecutor
 }
 
-func NewOpsHandler(repoSvc *service.RepositoryService, pipelineSvc *service.PipelineService, artifactSvc *service.ArtifactService, userSvc *service.UserService) *OpsHandler {
+func NewOpsHandler(repoSvc *service.RepositoryService, pipelineSvc *service.PipelineService, artifactSvc *service.ArtifactService, userSvc *service.UserService, gw *gateway.Gateway) *OpsHandler {
 	return &OpsHandler{
 		repoSvc:     repoSvc,
 		pipelineSvc: pipelineSvc,
 		artifactSvc: artifactSvc,
 		userSvc:     userSvc,
+		executor:    server.NewOpsExecutor(gw),
 	}
 }
 
@@ -48,6 +53,62 @@ func (h *OpsHandler) requireProdWrite(c *gin.Context, environment string) bool {
 		return false
 	}
 	return true
+}
+
+// effectivePipelineEnv recomputes the authoritative environment from the
+// pipeline's target nodes. A stored pipelines.environment value is never used
+// for authorization because it is operator-declared metadata.
+func (h *OpsHandler) effectivePipelineEnv(c *gin.Context, pl *model.DeployPipeline) (string, bool) {
+	env, err := h.pipelineSvc.EffectiveEnvironment(pl)
+	if err != nil {
+		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "cannot determine authoritative pipeline environment: " + err.Error()})
+		return "", false
+	}
+	return env, true
+}
+
+// actorFromContext builds the governance identity for REST-initiated ops calls.
+func actorFromContext(c *gin.Context) server.OpsActor {
+	actor := server.OpsActor{Type: "user", Name: "admin"}
+	if claims := middleware.GetClaims(c); claims != nil {
+		actor.ID = claims.UserID
+		if claims.Username != "" {
+			actor.Name = claims.Username
+		}
+	}
+	actor.ClientIP = audit.ClientIP(c.Request)
+	return actor
+}
+
+// writeExecutionResult maps a gateway CallResult to the REST contract, keeping
+// approval suspension, denials and rate limits distinct from transport errors.
+func writeExecutionResult(c *gin.Context, res gateway.CallResult) {
+	payload := gin.H{
+		"code":     res.Code,
+		"message":  res.Message,
+		"trace_id": res.TraceID,
+	}
+	if res.ApprovalID > 0 {
+		payload["approval_id"] = res.ApprovalID
+	}
+	if res.RetryAfter != "" {
+		payload["retry_after"] = res.RetryAfter
+	}
+	if res.Data != nil && res.Code != "ok" {
+		payload["result"] = res.Data
+	}
+	switch res.Code {
+	case "ok":
+		c.JSON(http.StatusOK, gin.H{"data": res.Data, "trace_id": res.TraceID})
+	case "approval_required":
+		c.JSON(http.StatusAccepted, gin.H{"data": payload})
+	case "denied":
+		c.JSON(http.StatusForbidden, gin.H{"error": res.Message, "data": payload})
+	case "rate_limit_exceeded", "daily_budget_exceeded":
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": res.Message, "data": payload})
+	default:
+		c.JSON(http.StatusBadRequest, gin.H{"error": res.Message, "data": payload})
+	}
 }
 
 // ---- Repositories ----
@@ -220,7 +281,16 @@ func (h *OpsHandler) CreatePipeline(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	if !h.requireProdWrite(c, req.Environment) {
+	derived, _, err := h.pipelineSvc.DeriveEnvironment(req.TargetNodeIDsJSON)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	envForAuth := derived
+	if envForAuth == "" {
+		envForAuth = req.Environment
+	}
+	if !h.requireProdWrite(c, envForAuth) {
 		return
 	}
 	in := req.toModel()
@@ -248,7 +318,29 @@ func (h *OpsHandler) UpdatePipeline(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
 		return
 	}
-	if !h.requireProdWrite(c, existing.Environment) || !h.requireProdWrite(c, in.Environment) {
+	targets := existing.TargetNodeIDsJSON
+	if strings.TrimSpace(req.TargetNodeIDsJSON) != "" {
+		targets = req.TargetNodeIDsJSON
+	}
+	derived, _, err := h.pipelineSvc.DeriveEnvironment(targets)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	existingEnv, ok := h.effectivePipelineEnv(c, existing)
+	if !ok {
+		return
+	}
+	newEnv := derived
+	if newEnv == "" {
+		newEnv = strings.TrimSpace(req.Environment)
+	}
+	if newEnv == "" {
+		newEnv = existingEnv
+	}
+	// Moving nodes into prod and removing them from prod both require the
+	// production permission: environment changes re-authorize the pipeline.
+	if !h.requireProdWrite(c, existingEnv) || !h.requireProdWrite(c, newEnv) {
 		return
 	}
 	item, err := h.pipelineSvc.Update(id, in)
@@ -274,7 +366,11 @@ func (h *OpsHandler) DeletePipeline(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
 		return
 	}
-	if !h.requireProdWrite(c, pl.Environment) {
+	env, ok := h.effectivePipelineEnv(c, pl)
+	if !ok {
+		return
+	}
+	if !h.requireProdWrite(c, env) {
 		return
 	}
 	if err := h.pipelineSvc.Delete(id); err != nil {
@@ -303,19 +399,20 @@ func (h *OpsHandler) RunPipeline(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
 		return
 	}
-	if !h.requireProdWrite(c, pl.Environment) {
+	env, ok := h.effectivePipelineEnv(c, pl)
+	if !ok {
 		return
 	}
-	actor := "admin"
-	if claims := middleware.GetClaims(c); claims != nil && claims.Username != "" {
-		actor = claims.Username
-	}
-	res, err := h.pipelineSvc.Run(c.Request.Context(), id, body.Branch, "manual", actor)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+	if !h.requireProdWrite(c, env) {
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"data": res})
+	// Route through the same governance pipeline as the MCP pipeline_run tool:
+	// policy decision, approval suspension, output sanitization and audit.
+	res := h.executor.Execute(c.Request.Context(), actorFromContext(c), "pipeline_run", map[string]any{
+		"pipeline_id": int(id),
+		"branch":      body.Branch,
+	})
+	writeExecutionResult(c, res)
 }
 
 func (h *OpsHandler) ListArtifacts(c *gin.Context) {
@@ -347,19 +444,18 @@ func (h *OpsHandler) RollbackPipeline(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
 		return
 	}
-	if !h.requireProdWrite(c, pl.Environment) {
+	env, ok := h.effectivePipelineEnv(c, pl)
+	if !ok {
 		return
 	}
-	actor := "admin"
-	if claims := middleware.GetClaims(c); claims != nil && claims.Username != "" {
-		actor = claims.Username
-	}
-	res, err := h.pipelineSvc.Rollback(c.Request.Context(), id, body.ArtifactID, actor)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+	if !h.requireProdWrite(c, env) {
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"data": res})
+	res := h.executor.Execute(c.Request.Context(), actorFromContext(c), "pipeline_rollback", map[string]any{
+		"pipeline_id": int(id),
+		"artifact_id": int(body.ArtifactID),
+	})
+	writeExecutionResult(c, res)
 }
 
 // ---- Deploy Histories ----
@@ -409,13 +505,15 @@ func (h *OpsHandler) ContinueHistory(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
 		return
 	}
-	if !h.requireProdWrite(c, pl.Environment) {
+	env, ok := h.effectivePipelineEnv(c, pl)
+	if !ok {
 		return
 	}
-	res, err := h.pipelineSvc.ContinueBatch(c.Request.Context(), id)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+	if !h.requireProdWrite(c, env) {
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"data": res})
+	res := h.executor.Execute(c.Request.Context(), actorFromContext(c), "pipeline_continue", map[string]any{
+		"history_id": int(id),
+	})
+	writeExecutionResult(c, res)
 }

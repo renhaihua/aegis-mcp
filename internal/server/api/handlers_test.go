@@ -16,6 +16,7 @@ import (
 	"aegis-mcp/internal/gateway"
 	"aegis-mcp/internal/limiter"
 	"aegis-mcp/internal/model"
+	"aegis-mcp/internal/server"
 	"aegis-mcp/internal/server/agent_client"
 	"aegis-mcp/internal/server/api"
 	"aegis-mcp/internal/server/service"
@@ -41,6 +42,7 @@ type testEnv struct {
 	settingsSvc *service.SettingsService
 	approvalSvc *service.ApprovalService
 	gw          *gateway.Gateway
+	auditWriter *audit.AsyncWriter[model.AuditLog]
 }
 
 func newTestEnv(t *testing.T) *testEnv {
@@ -76,11 +78,13 @@ func newTestEnv(t *testing.T) *testEnv {
 	policySvc := service.NewPolicyService(db)
 	gw := gateway.New(lim, auditWriter)
 	gw.SetPolicyEvaluator(policySvc)
+	gw.RegisterProvider(server.NewOpsProvider(nodeSvc, repoSvc, pipelineSvc, artifactSvc, ac))
 	approvalSvc := service.NewApprovalService(db, gw, settingsSvc)
 	auditSvc := service.NewAuditService(db, settingsSvc)
 	upstreamSvc := service.NewUpstreamService(db, gw, bootRes.JWTSecret)
 	metricsSvc := service.NewMetricsService(db)
 	gw.SetApprovalHook(approvalSvc)
+	gw.SetTokenLookup(tokenSvc)
 
 	router := api.NewRouter(api.RouterDeps{
 		DB:          db,
@@ -116,6 +120,7 @@ func newTestEnv(t *testing.T) *testEnv {
 		settingsSvc: settingsSvc,
 		approvalSvc: approvalSvc,
 		gw:          gw,
+		auditWriter: auditWriter,
 	}
 	return env
 }
@@ -292,13 +297,24 @@ func TestRepositoryHandlersIgnoreMassAssignmentFields(t *testing.T) {
 
 func TestPipelineHandlersCRUDAndProdGuard(t *testing.T) {
 	env := newTestEnv(t)
+	if _, err := env.policySvc.ApplyTemplate(service.DefaultPolicyTemplateID, "merge"); err != nil {
+		t.Fatalf("seed policy template: %v", err)
+	}
+	if rules, err := env.policySvc.List(); err != nil || len(rules) == 0 {
+		t.Fatalf("policy rules after template: n=%d err=%v", len(rules), err)
+	}
 	repoDir := t.TempDir()
+	node := &model.Node{Name: "p-node", Host: "127.0.0.1", Environment: "test", Token: "node-token-0123456789abcdef"}
+	if err := env.nodeSvc.Create(node); err != nil {
+		t.Fatalf("create node: %v", err)
+	}
+	nodeIDs := fmt.Sprintf("[%d]", node.ID)
 
 	rec := env.do(t, http.MethodGet, "/api/pipelines", nil)
 	env.expect(t, rec, http.StatusOK, "list pipelines")
 
 	rec = env.do(t, http.MethodPost, "/api/pipelines", map[string]any{
-		"name": "p1", "repository_id": 1, "environment": "test", "target_node_ids_json": "[1]",
+		"name": "p1", "repository_id": 1, "environment": "test", "target_node_ids_json": nodeIDs,
 	})
 	env.expect(t, rec, http.StatusCreated, "create pipeline")
 	var created struct {

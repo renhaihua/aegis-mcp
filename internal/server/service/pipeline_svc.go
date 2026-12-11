@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"aegis-mcp/internal/gateway"
 	"aegis-mcp/internal/model"
 	"aegis-mcp/internal/security"
 	"aegis-mcp/internal/server/agent_client"
@@ -126,19 +127,102 @@ func (s *PipelineService) GetByName(name string) (*model.DeployPipeline, error) 
 	return &p, nil
 }
 
+// DeriveEnvironment returns the authoritative environment of a target node set:
+// the highest-ranked Environment among the referenced nodes. It fails closed if
+// the node list cannot be parsed or references missing nodes, because an
+// unverifiable target set must never authorize a deployment.
+func (s *PipelineService) DeriveEnvironment(targetNodeIDsJSON string) (string, int, error) {
+	raw := strings.TrimSpace(targetNodeIDsJSON)
+	if raw == "" || raw == "[]" {
+		return "", 0, nil
+	}
+	var ids []uint
+	if err := json.Unmarshal([]byte(raw), &ids); err != nil {
+		return "", 0, fmt.Errorf("invalid target_node_ids_json: %w", err)
+	}
+	seen := make(map[uint]struct{}, len(ids))
+	unique := make([]uint, 0, len(ids))
+	for _, id := range ids {
+		if id == 0 {
+			return "", 0, errors.New("target_node_ids_json must not contain node id 0")
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	if len(unique) == 0 {
+		return "", 0, nil
+	}
+	var nodes []model.Node
+	if err := s.db.Select("id", "environment").Where("id IN ?", unique).Find(&nodes).Error; err != nil {
+		return "", 0, fmt.Errorf("load target nodes: %w", err)
+	}
+	if len(nodes) != len(unique) {
+		found := make(map[uint]struct{}, len(nodes))
+		for _, n := range nodes {
+			found[n.ID] = struct{}{}
+		}
+		missing := make([]string, 0, len(unique)-len(nodes))
+		for _, id := range unique {
+			if _, ok := found[id]; !ok {
+				missing = append(missing, fmt.Sprintf("%d", id))
+			}
+		}
+		return "", 0, fmt.Errorf("target nodes not found: %s", strings.Join(missing, ","))
+	}
+	env := ""
+	rank := -1
+	for _, n := range nodes {
+		r := gateway.EnvironmentRank(n.Environment)
+		if r > rank {
+			rank = r
+			env = gateway.NormalizeEnvironment(n.Environment)
+		}
+	}
+	return env, len(unique), nil
+}
+
+// EffectiveEnvironment recomputes the environment of a persisted pipeline from
+// its target nodes. Stored Environment is never trusted for authorization.
+func (s *PipelineService) EffectiveEnvironment(p *model.DeployPipeline) (string, error) {
+	if p == nil {
+		return "", ErrPipelineNotFound
+	}
+	derived, _, err := s.DeriveEnvironment(p.TargetNodeIDsJSON)
+	if err != nil {
+		return "", err
+	}
+	if derived != "" {
+		return derived, nil
+	}
+	return gateway.NormalizeEnvironment(p.Environment), nil
+}
+
 func (s *PipelineService) Create(p *model.DeployPipeline) error {
 	p.Name = strings.TrimSpace(p.Name)
 	if p.Name == "" {
 		return errors.New("pipeline name is required")
 	}
-	if p.Environment == "" {
+	if strings.TrimSpace(p.TargetNodeIDsJSON) == "" {
+		p.TargetNodeIDsJSON = "[]"
+	}
+	derived, _, err := s.DeriveEnvironment(p.TargetNodeIDsJSON)
+	if err != nil {
+		return err
+	}
+	declared := strings.TrimSpace(p.Environment)
+	if derived != "" && declared != "" && !strings.EqualFold(declared, derived) {
+		return fmt.Errorf("pipeline environment %q does not match its target nodes (authoritative environment is %q); environment is derived from target nodes", declared, derived)
+	}
+	if derived != "" {
+		p.Environment = derived
+	} else if declared == "" {
 		p.Environment = "test"
 	}
 	if p.ArtifactRetention <= 0 {
 		p.ArtifactRetention = 5
-	}
-	if strings.TrimSpace(p.TargetNodeIDsJSON) == "" {
-		p.TargetNodeIDsJSON = "[]"
 	}
 	return s.db.Create(p).Error
 }
@@ -148,14 +232,28 @@ func (s *PipelineService) Update(id uint, in model.DeployPipeline) (*model.Deplo
 	if err != nil {
 		return nil, err
 	}
+	// Environment is authoritative and derived from the (merged) target node set:
+	// a hand-declared value must match the derived one or the update is rejected.
+	targets := existing.TargetNodeIDsJSON
+	if strings.TrimSpace(in.TargetNodeIDsJSON) != "" {
+		targets = in.TargetNodeIDsJSON
+	}
+	derived, _, err := s.DeriveEnvironment(targets)
+	if err != nil {
+		return nil, err
+	}
+	declared := strings.TrimSpace(in.Environment)
+	if derived != "" && declared != "" && !strings.EqualFold(declared, derived) {
+		return nil, fmt.Errorf("pipeline environment %q does not match its target nodes (authoritative environment is %q); environment is derived from target nodes", declared, derived)
+	}
 	if v := strings.TrimSpace(in.Name); v != "" {
 		existing.Name = v
 	}
 	if in.RepositoryID > 0 {
 		existing.RepositoryID = in.RepositoryID
 	}
-	if v := strings.TrimSpace(in.Environment); v != "" {
-		existing.Environment = v
+	if derived != "" {
+		existing.Environment = derived
 	}
 	existing.BuildNodeID = in.BuildNodeID
 	if strings.TrimSpace(in.TargetNodeIDsJSON) != "" {

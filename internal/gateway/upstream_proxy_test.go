@@ -52,7 +52,7 @@ func TestUpstreamClientSessionReuseAndIsError(t *testing.T) {
 	policy := security.OutboundPolicy{AllowPrivate: true}
 	client := NewUpstreamMCPClientWithPolicy(policy)
 	provider := NewUpstreamProxyProvider(model.UpstreamMCPServer{Name: "up", Endpoint: srv.URL}, nil, []model.UpstreamMCPTool{
-		{FullName: "up__do", Enabled: true, SchemaJSON: `{"type":"object"}`},
+		{FullName: "up__do", Original: "do", Enabled: true, PinStatus: "approved", PinnedHash: "hash-ok", SchemaJSON: `{"type":"object"}`},
 	})
 	provider.client = client
 
@@ -73,5 +73,36 @@ func TestUpstreamClientSessionReuseAndIsError(t *testing.T) {
 	}
 	if specs := provider.Tools(); len(specs) != 1 || specs[0].SchemaJSON == "" {
 		t.Fatalf("upstream tool schema not forwarded: %#v", specs)
+	}
+}
+
+func TestUpstreamProxyPinEnforcement(t *testing.T) {
+	provider := NewUpstreamProxyProvider(
+		model.UpstreamMCPServer{Name: "up", Environment: "", Endpoint: "http://127.0.0.1:19999"},
+		nil,
+		[]model.UpstreamMCPTool{
+			{FullName: "up__drifted", Original: "drifted", Enabled: true, PinStatus: "drifted", PinnedHash: "old"},
+			{FullName: "up__pending", Original: "pending", Enabled: true, PinStatus: "pending_review", PinnedHash: ""},
+			{FullName: "up__unpinned", Original: "unpinned", Enabled: true, PinStatus: "approved", PinnedHash: ""},
+			{FullName: "up__disabled", Original: "disabled", Enabled: false, PinStatus: "approved", PinnedHash: "h1"},
+			{FullName: "up__ok", Original: "ok", Enabled: true, PinStatus: "approved", PinnedHash: "h2"},
+		},
+	)
+	if env := provider.FixedEnvironment(); env != "global" {
+		t.Fatalf("expected empty environment to map to global, got %q", env)
+	}
+	specs := provider.Tools()
+	if len(specs) != 1 || specs[0].Name != "up__ok" {
+		t.Fatalf("expected only up__ok exposed, got %+v", specs)
+	}
+	// Runtime Invoke guard must reject unapproved/drifted/unpinned tools (closing ExecuteApproved TOCTOU).
+	for _, blocked := range []string{"up__drifted", "up__pending", "up__unpinned", "up__disabled", "up__missing"} {
+		res, err := provider.Invoke(context.Background(), CallRequest{Provider: "up", ToolName: blocked})
+		if err != nil {
+			t.Fatalf("unexpected error for %s: %v", blocked, err)
+		}
+		if res.Code != "denied" {
+			t.Fatalf("expected denied for %s, got %+v", blocked, res)
+		}
 	}
 }

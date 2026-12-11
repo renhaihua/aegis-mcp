@@ -47,6 +47,7 @@ type UpstreamMCPServer struct {
 	Endpoint    string     `gorm:"size:512;not null" json:"endpoint"`
 	HeadersJSON string     `gorm:"type:text" json:"-"` // Encrypted/protected upstream auth headers
 	Environment string     `gorm:"size:32;default:'dev'" json:"environment"`
+	PinMode     string     `gorm:"size:24;default:'tofu'" json:"pin_mode"` // tofu | strict
 	Enabled     bool       `gorm:"default:true" json:"enabled"`
 	Status      string     `gorm:"size:32;default:'unknown'" json:"status"`
 	LastSyncAt  *time.Time `json:"last_sync_at"`
@@ -54,17 +55,26 @@ type UpstreamMCPServer struct {
 	UpdatedAt   time.Time  `json:"updated_at"`
 }
 
-// UpstreamMCPTool caches discovered tools from an UpstreamMCPServer with risk metadata.
+// UpstreamMCPTool caches discovered tools from an UpstreamMCPServer with risk & pin metadata.
 type UpstreamMCPTool struct {
-	ID          uint      `gorm:"primaryKey" json:"id"`
-	ServerID    uint      `gorm:"index;not null" json:"server_id"`
-	FullName    string    `gorm:"size:192;uniqueIndex;not null" json:"full_name"` // <server_name>__<tool_name>
-	Original    string    `gorm:"size:128;not null" json:"original_name"`
-	Description string    `gorm:"type:text" json:"description"`
-	SchemaJSON  string    `gorm:"type:text" json:"schema_json"`
-	HighRisk    bool      `gorm:"default:true" json:"high_risk"`
-	Enabled     bool      `gorm:"default:true" json:"enabled"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	ID                 uint       `gorm:"primaryKey" json:"id"`
+	ServerID           uint       `gorm:"index;not null" json:"server_id"`
+	FullName           string     `gorm:"size:192;uniqueIndex;not null" json:"full_name"` // <server_name>__<tool_name>
+	Original           string     `gorm:"size:128;not null" json:"original_name"`
+	Description        string     `gorm:"type:text" json:"description"`
+	SchemaJSON         string     `gorm:"type:text" json:"schema_json"`
+	HighRisk           bool       `gorm:"default:true" json:"high_risk"`
+	Enabled            bool       `gorm:"default:true" json:"enabled"`
+	PinnedHash         string     `gorm:"size:64;index" json:"pinned_hash"`
+	CurrentHash        string     `gorm:"size:64" json:"current_hash"`
+	PinStatus          string     `gorm:"size:24;index;default:'approved'" json:"pin_status"` // approved | pending_review | drifted | blocked
+	PendingDescription string     `gorm:"type:text" json:"pending_description,omitempty"`
+	PendingSchemaJSON  string     `gorm:"type:text" json:"pending_schema_json,omitempty"`
+	PoisonRiskLevel    string     `gorm:"size:16;default:'none'" json:"poison_risk_level"` // none | warning | high
+	PoisonReasonsJSON  string     `gorm:"type:text" json:"poison_reasons_json,omitempty"`
+	ApprovedBy         uint       `json:"approved_by,omitempty"`
+	ApprovedAt         *time.Time `json:"approved_at,omitempty"`
+	UpdatedAt          time.Time  `json:"updated_at"`
 }
 
 // AgentToken represents a scoped MCP credential issued to an AI Coding Agent.
@@ -99,6 +109,7 @@ type ApprovalPolicy struct {
 	ProviderPattern string    `gorm:"size:128;default:'*'" json:"provider_pattern"`
 	EnvPattern      string    `gorm:"size:128;default:'*'" json:"env_pattern"`
 	ToolPattern     string    `gorm:"size:128;default:'*'" json:"tool_pattern"`
+	RiskScope       string    `gorm:"size:32;default:''" json:"risk_scope"` // "" or "*" = all | high_risk | read_only
 	CommandPrefixes string    `gorm:"type:text" json:"command_prefixes"` // JSON array of allowed command prefixes
 	TimeWindow      string    `gorm:"size:64" json:"time_window"`        // e.g. "09:00-18:00"
 	Effect          string    `gorm:"size:32;not null" json:"effect"`    // deny | require_approval | auto_approve

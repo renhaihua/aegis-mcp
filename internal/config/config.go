@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -21,9 +22,25 @@ type ServerSection struct {
 	WebPort    int    `yaml:"web_port"`
 	MCPPort    int    `yaml:"mcp_port"`
 	AdminToken string `yaml:"admin_token"`
+	PublicURL  string `yaml:"public_url"`
 	// AllowLocalBuild enables server-side local builds (BuildNodeID=0). It is
 	// disabled by default because local builds bypass Agent host guards.
 	AllowLocalBuild bool `yaml:"allow_local_build"`
+	// UpstreamDriftIntervalSec configures the background upstream tool pin
+	// drift inspection interval in seconds (nil = 300s default, <= 0 = disabled).
+	UpstreamDriftIntervalSec *int `yaml:"upstream_drift_interval_sec"`
+}
+
+// UpstreamDriftInterval returns the configured drift inspection interval.
+// Nil defaults to 5 minutes; non-positive values disable the background watcher.
+func (s ServerSection) UpstreamDriftInterval() time.Duration {
+	if s.UpstreamDriftIntervalSec == nil {
+		return 5 * time.Minute
+	}
+	if *s.UpstreamDriftIntervalSec <= 0 {
+		return 0
+	}
+	return time.Duration(*s.UpstreamDriftIntervalSec) * time.Second
 }
 
 type DatabaseSection struct {
@@ -110,6 +127,9 @@ func LoadServerConfig(path string) (*ServerConfig, error) {
 	}
 	if cfg.Server.MCPPort <= 0 {
 		cfg.Server.MCPPort = 9090
+	}
+	if v := strings.TrimSpace(os.Getenv("AEGIS_PUBLIC_URL")); v != "" {
+		cfg.Server.PublicURL = v
 	}
 	if cfg.Database.Driver == "" {
 		cfg.Database.Driver = "sqlite"

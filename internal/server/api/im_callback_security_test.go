@@ -116,4 +116,28 @@ func TestIMCallbackFailClosed(t *testing.T) {
 	if rec := post(fresh, "replay-once", "ghost", "s3cret", true); rec.Code != http.StatusConflict {
 		t.Fatalf("nonce replay: expected 409, got %d %s", rec.Code, rec.Body.String())
 	}
+
+	// 6. Native callback without configured verification/encrypt token fails closed (401).
+	nativeReq := httptest.NewRequest(http.MethodPost, "/api/im/callback/feishu", bytes.NewReader([]byte(`{"type":"url_verification","challenge":"c1"}`)))
+	nativeReq.Header.Set("Content-Type", "application/json")
+	nativeRec := httptest.NewRecorder()
+	r.ServeHTTP(nativeRec, nativeReq)
+	if nativeRec.Code != http.StatusUnauthorized {
+		t.Fatalf("native callback without token: expected 401, got %d %s", nativeRec.Code, nativeRec.Body.String())
+	}
+
+	// 7. Native Feishu url_verification succeeds when VerificationToken is configured.
+	cfg, _ := settingsSvc.Load()
+	cfg.IM.Feishu.VerificationToken = "fs-chal-token"
+	if _, err := settingsSvc.Save(*cfg); err != nil {
+		t.Fatal(err)
+	}
+	chalBody, _ := json.Marshal(map[string]any{"type": "url_verification", "token": "fs-chal-token", "challenge": "hello-feishu"})
+	chalReq := httptest.NewRequest(http.MethodPost, "/api/im/callback/feishu", bytes.NewReader(chalBody))
+	chalReq.Header.Set("Content-Type", "application/json")
+	chalRec := httptest.NewRecorder()
+	r.ServeHTTP(chalRec, chalReq)
+	if chalRec.Code != http.StatusOK || !bytes.Contains(chalRec.Body.Bytes(), []byte("hello-feishu")) {
+		t.Fatalf("feishu url_verification failed: %d %s", chalRec.Code, chalRec.Body.String())
+	}
 }

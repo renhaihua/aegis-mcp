@@ -75,6 +75,19 @@ type CallResult struct {
 	FailureLogs string `json:"failure_logs,omitempty"` // AI-native error snippet for self-diagnosis
 }
 
+// FixedEnvProvider is optionally implemented by providers bound to a single
+// static environment (e.g. UpstreamProxyProvider). Dynamic-env providers such
+// as BuiltinOpsProvider omit this interface and resolve environment per call.
+type FixedEnvProvider interface {
+	FixedEnvironment() string
+}
+
+type toolIndexEntry struct {
+	Provider string
+	FixedEnv string
+	HighRisk bool
+}
+
 // Provider executes a governed tool call after passing the AegisMCP pipeline.
 type Provider interface {
 	Name() string
@@ -90,12 +103,15 @@ type Gateway struct {
 	limiter         limiter.Limiter
 	policyEvaluator PolicyEvaluator
 	approvalHook    ApprovalHook
+	tokenLookup     TokenLookup
 	sanitizer       *OutputSanitizer
 	auditWriter     *audit.AsyncWriter[model.AuditLog]
 	mcpServer       *server.MCPServer
 	// providerTools tracks the MCP tool names registered per provider so a
 	// provider can be refreshed or unregistered without leaking stale tools.
 	providerTools map[string][]string
+	toolHighRisk  map[string]bool
+	toolMeta      map[string]toolIndexEntry
 }
 
 // SetSanitizerRules updates the OutputSanitizer regex rules dynamically.
@@ -123,23 +139,39 @@ func (g *Gateway) SetApprovalHook(h ApprovalHook) {
 	g.mu.Unlock()
 }
 
+// SetTokenLookup attaches the AgentToken store used to re-verify credentials
+// immediately before an approved call is resumed.
+func (g *Gateway) SetTokenLookup(l TokenLookup) {
+	g.mu.Lock()
+	g.tokenLookup = l
+	g.mu.Unlock()
+}
+
 func New(lim limiter.Limiter, auditWriter *audit.AsyncWriter[model.AuditLog]) *Gateway {
 	if lim == nil {
 		lim = limiter.NewMemoryLimiter()
 	}
-	mcpSrv := server.NewMCPServer(
-		"AegisMCP Gateway",
-		version.Version,
-		server.WithToolCapabilities(true),
-	)
 	g := &Gateway{
 		providers:     make(map[string]Provider),
 		limiter:       lim,
 		sanitizer:     NewOutputSanitizer(nil, 64*1024),
 		auditWriter:   auditWriter,
-		mcpServer:     mcpSrv,
 		providerTools: make(map[string][]string),
+		toolHighRisk:  make(map[string]bool),
+		toolMeta:      make(map[string]toolIndexEntry),
 	}
+	hooks := &server.Hooks{}
+	hooks.AddAfterListTools(func(ctx context.Context, _ any, _ *mcp.ListToolsRequest, result *mcp.ListToolsResult) {
+		if result != nil {
+			result.Tools = g.filterToolsForContext(ctx, result.Tools)
+		}
+	})
+	g.mcpServer = server.NewMCPServer(
+		"AegisMCP Gateway",
+		version.Version,
+		server.WithToolCapabilities(true),
+		server.WithHooks(hooks),
+	)
 	core := &coreProvider{gw: g}
 	g.RegisterInternalProvider(core)
 	g.registerCoreTools()
@@ -162,10 +194,35 @@ func (g *Gateway) RegisterInternalProvider(p Provider) {
 
 func (g *Gateway) registerProvider(p Provider, exposeTools bool) {
 	name := p.Name()
+	specs := p.Tools()
+	fixedEnv := ""
+	if fp, ok := p.(FixedEnvProvider); ok {
+		fixedEnv = strings.TrimSpace(fp.FixedEnvironment())
+	}
+
 	g.mu.Lock()
 	if old, ok := g.providerTools[name]; ok && len(old) > 0 {
 		g.mcpServer.DeleteTools(old...)
+		for _, oldName := range old {
+			delete(g.toolMeta, oldName)
+		}
 		delete(g.providerTools, name)
+	}
+	prefix := name + ":"
+	for k := range g.toolHighRisk {
+		if strings.HasPrefix(k, prefix) {
+			delete(g.toolHighRisk, k)
+		}
+	}
+	for _, spec := range specs {
+		g.toolHighRisk[name+":"+spec.Name] = spec.HighRisk
+		if exposeTools {
+			g.toolMeta[spec.Name] = toolIndexEntry{
+				Provider: name,
+				FixedEnv: fixedEnv,
+				HighRisk: spec.HighRisk,
+			}
+		}
 	}
 	g.providers[name] = p
 	g.mu.Unlock()
@@ -173,8 +230,8 @@ func (g *Gateway) registerProvider(p Provider, exposeTools bool) {
 	if !exposeTools {
 		return
 	}
-	registered := make([]string, 0)
-	for _, spec := range p.Tools() {
+	registered := make([]string, 0, len(specs))
+	for _, spec := range specs {
 		specCopy := spec
 		var tool mcp.Tool
 		if specCopy.SchemaJSON != "" {
@@ -214,9 +271,62 @@ func (g *Gateway) UnregisterProvider(name string) {
 	defer g.mu.Unlock()
 	if tools, ok := g.providerTools[name]; ok && len(tools) > 0 {
 		g.mcpServer.DeleteTools(tools...)
+		for _, toolName := range tools {
+			delete(g.toolMeta, toolName)
+		}
 		delete(g.providerTools, name)
 	}
+	prefix := name + ":"
+	for k := range g.toolHighRisk {
+		if strings.HasPrefix(k, prefix) {
+			delete(g.toolHighRisk, k)
+		}
+	}
 	delete(g.providers, name)
+}
+
+func (g *Gateway) filterToolsForContext(ctx context.Context, tools []mcp.Tool) []mcp.Tool {
+	tok, ok := AgentTokenFromContext(ctx)
+	if !ok || tok == nil {
+		return []mcp.Tool{} // fail-closed when token metadata is absent
+	}
+	scopes := parseJSONStringList(tok.ScopesJSON)
+	allowedEnvs := parseJSONStringList(tok.AllowedEnvsJSON)
+
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+
+	filtered := make([]mcp.Tool, 0, len(tools))
+	for _, t := range tools {
+		meta, exists := g.toolMeta[t.Name]
+		if !exists {
+			continue // fail-closed
+		}
+		// approval_status must stay visible to any valid token so suspended
+		// calls can always be polled for review progress and execution output.
+		if meta.Provider == "aegis_core" && t.Name == "approval_status" {
+			filtered = append(filtered, t)
+			continue
+		}
+		if !MatchScope(scopes, meta.Provider, t.Name) {
+			continue
+		}
+		if meta.FixedEnv != "" && !MatchAllowedEnv(allowedEnvs, meta.FixedEnv) {
+			continue
+		}
+		filtered = append(filtered, t)
+	}
+	return filtered
+}
+
+func (g *Gateway) isToolHighRisk(provider, toolName string) bool {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	hr, ok := g.toolHighRisk[provider+":"+toolName]
+	if !ok {
+		return true // fail-closed when tool metadata is absent
+	}
+	return hr
 }
 
 // RefreshProvider re-reads a provider's tool list and replaces its exposed MCP
@@ -324,8 +434,12 @@ func (g *Gateway) Invoke(ctx context.Context, req CallRequest) CallResult {
 	}
 
 	// 1. Scope & AllowedEnvs check for Agent Token calls (fail-closed on empty scopes).
+	// Core self-service tools have no environment dimension, and approval_status
+	// is always permitted for the owning token (GetStatus enforces ActorID match).
 	if req.ActorType == "agent" && req.TokenID > 0 {
-		if !MatchScope(req.Scopes, req.Provider, req.ToolName) {
+		isCoreTool := req.Provider == "aegis_core"
+		isApprovalStatus := isCoreTool && req.ToolName == "approval_status"
+		if !isApprovalStatus && !MatchScope(req.Scopes, req.Provider, req.ToolName) {
 			res := CallResult{
 				Code:    "denied",
 				Message: fmt.Sprintf("agent token %q does not have scope permission for %s:%s", req.ActorName, req.Provider, req.ToolName),
@@ -334,7 +448,7 @@ func (g *Gateway) Invoke(ctx context.Context, req CallRequest) CallResult {
 			g.recordAudit(req, "denied", "error", res, time.Since(start))
 			return res
 		}
-		if !MatchAllowedEnv(req.AllowedEnvs, req.Environment) {
+		if !isCoreTool && !MatchAllowedEnv(req.AllowedEnvs, req.Environment) {
 			res := CallResult{
 				Code:    "denied",
 				Message: fmt.Sprintf("agent token %q is not permitted to access environment %q", req.ActorName, req.Environment),
@@ -379,6 +493,10 @@ func (g *Gateway) Invoke(ctx context.Context, req CallRequest) CallResult {
 	// must not fall into the default manual-approval policy or they could never
 	// be polled from within an approval flow.
 	coreReadOnly := req.Provider == "aegis_core"
+	writeAction := true
+	if !coreReadOnly {
+		writeAction = g.isWriteAction(req.Provider, req.ToolName)
+	}
 	if !coreReadOnly && pe != nil {
 		evalRes, evalErr := pe.Evaluate(ctx, PolicyEvalRequest{
 			ActorType:   req.ActorType,
@@ -386,6 +504,7 @@ func (g *Gateway) Invoke(ctx context.Context, req CallRequest) CallResult {
 			Provider:    req.Provider,
 			Environment: req.Environment,
 			ToolName:    req.ToolName,
+			HighRisk:    &writeAction,
 			Arguments:   req.Arguments,
 		})
 		if evalErr != nil {
@@ -415,9 +534,12 @@ func (g *Gateway) Invoke(ctx context.Context, req CallRequest) CallResult {
 		}
 	}
 
-	// Defense-in-depth built-in production guard (never bypassable even if policy evaluator is nil or misconfigured).
-	if !coreReadOnly && strings.EqualFold(req.Environment, "prod") && req.ActorType == "agent" {
-		reason := "production write/ops actions require human approval (built-in AegisMCP policy)"
+	// Defense-in-depth built-in production guard for write/high-risk tools. The
+	// classification is derived from provider+tool identity (see isWriteAction),
+	// not from the admin-editable HighRisk metadata, so it cannot be turned off
+	// by flipping a risk flag.
+	if !coreReadOnly && strings.EqualFold(req.Environment, "prod") && req.ActorType == "agent" && writeAction {
+		reason := "production write/high-risk actions require human approval (built-in AegisMCP policy)"
 		return g.suspendForApproval(ctx, req, matchedPolicyID, policySnapshot, reason, "success", start)
 	}
 
@@ -444,6 +566,9 @@ func (g *Gateway) Invoke(ctx context.Context, req CallRequest) CallResult {
 			Message: err.Error(),
 			TraceID: req.TraceID,
 		}
+		// Provider/agent errors frequently embed upstream bodies, DSNs and file
+		// contents; they must pass the same output sanitizer as successful data.
+		res = g.sanitizer.SanitizeResult(res)
 		g.recordAudit(req, dispatchDecision, "error", res, time.Since(start))
 		return res
 	}
@@ -470,6 +595,10 @@ func (g *Gateway) Invoke(ctx context.Context, req CallRequest) CallResult {
 }
 
 // ExecuteApproved resumes execution of a human-approved tool call directly on the target provider.
+// The approval only proves that a human reviewed the call at suspension time: the
+// token, target resources and policy may all have changed since. Execution
+// therefore re-verifies the credential, recomputes the authoritative context and
+// re-evaluates policy, and audits an approval-vs-execution snapshot diff.
 func (g *Gateway) ExecuteApproved(ctx context.Context, req CallRequest) CallResult {
 	start := time.Now()
 	if req.TraceID == "" {
@@ -478,7 +607,10 @@ func (g *Gateway) ExecuteApproved(ctx context.Context, req CallRequest) CallResu
 	g.mu.RLock()
 	p, ok := g.providers[req.Provider]
 	ah := g.approvalHook
+	lookup := g.tokenLookup
+	pe := g.policyEvaluator
 	g.mu.RUnlock()
+
 	if req.ApprovalID > 0 && ah != nil {
 		canExecute, err := ah.CanExecute(ctx, req.ApprovalID)
 		if err != nil || !canExecute {
@@ -500,6 +632,106 @@ func (g *Gateway) ExecuteApproved(ctx context.Context, req CallRequest) CallResu
 		g.recordAudit(req, "approved_executed", "error", res, time.Since(start))
 		return res
 	}
+
+	snapshot := map[string]any{
+		"approval_id":          req.ApprovalID,
+		"approved_environment": NormalizeEnvironment(req.Environment),
+		"approved_tool":        req.ToolName,
+		"actor_type":           req.ActorType,
+	}
+	deny := func(reason string) CallResult {
+		snapshot["result"] = "denied"
+		snapshot["reason"] = reason
+		g.recordApprovalReevalAudit(req, "denied", snapshot)
+		res := CallResult{Code: "denied", Message: reason, TraceID: req.TraceID, ApprovalID: req.ApprovalID}
+		g.recordAudit(req, "approved_executed", "denied", res, time.Since(start))
+		return res
+	}
+
+	// 1. Re-verify the agent credential: revoked / expired / narrowed scope must
+	// invalidate an approval that was granted earlier.
+	if req.ActorType == "agent" {
+		if req.TokenID == 0 {
+			return deny("approved agent call has no token identity; re-approval required")
+		}
+		if lookup == nil {
+			return deny("approving agent token cannot be re-verified at execution time")
+		}
+		tok, err := lookup.TokenByID(req.TokenID)
+		if err != nil || tok == nil {
+			return deny("approving agent token no longer exists; re-approval required")
+		}
+		if !tok.Enabled {
+			return deny("approving agent token has been disabled; re-approval required")
+		}
+		if tok.ExpiresAt != nil && !time.Now().Before(*tok.ExpiresAt) {
+			return deny("approving agent token has expired; re-approval required")
+		}
+		scopes := parseJSONStringList(tok.ScopesJSON)
+		if !MatchScope(scopes, req.Provider, req.ToolName) {
+			return deny(fmt.Sprintf("agent token %q no longer has scope permission for %s:%s; re-approval required", tok.Name, req.Provider, req.ToolName))
+		}
+		req.Scopes = scopes
+		req.AllowedEnvs = parseJSONStringList(tok.AllowedEnvsJSON)
+		if req.MaxNodes == 0 {
+			req.MaxNodes = tok.MaxNodes
+		}
+		snapshot["token_id"] = tok.ID
+		snapshot["token_enabled"] = tok.Enabled
+	}
+
+	// 2. Recompute the authoritative environment and reject escalation that
+	// happened after approval (e.g. a target node was re-tagged as prod).
+	if resolver, isResolver := p.(ContextResolver); isResolver {
+		rc, rcErr := resolver.ResolveContext(ctx, req.ToolName, req.Arguments)
+		if rcErr != nil {
+			return deny(fmt.Sprintf("context resolution failed at execution time: %v", rcErr))
+		}
+		if rc.Environment != "" {
+			approvedEnv := NormalizeEnvironment(req.Environment)
+			currentEnv := NormalizeEnvironment(rc.Environment)
+			snapshot["current_environment"] = currentEnv
+			snapshot["environment_changed"] = approvedEnv != currentEnv
+			if EnvironmentRank(currentEnv) > EnvironmentRank(approvedEnv) {
+				return deny(fmt.Sprintf("target environment escalated from %q to %q after approval; re-approval required", approvedEnv, currentEnv))
+			}
+			req.Environment = rc.Environment
+		}
+		if rc.TargetNodeCount > 0 {
+			req.TargetNodeCount = rc.TargetNodeCount
+		}
+	}
+	if req.ActorType == "agent" && req.MaxNodes > 0 && req.TargetNodeCount > req.MaxNodes {
+		return deny(fmt.Sprintf("target node count (%d) now exceeds token max_nodes limit (%d); re-approval required", req.TargetNodeCount, req.MaxNodes))
+	}
+	if req.ActorType == "agent" && !MatchAllowedEnv(req.AllowedEnvs, req.Environment) {
+		return deny(fmt.Sprintf("agent token is no longer permitted to access environment %q; re-approval required", req.Environment))
+	}
+
+	// 3. Re-evaluate policy with the execution-time context. require_approval is
+	// expected here (an approval is already satisfied); only an explicit deny or
+	// an engine failure invalidates the approval.
+	if pe != nil && req.Provider != "aegis_core" {
+		writeAction := g.isWriteAction(req.Provider, req.ToolName)
+		evalRes, evalErr := pe.Evaluate(ctx, PolicyEvalRequest{
+			ActorType:   req.ActorType,
+			ActorName:   req.ActorName,
+			Provider:    req.Provider,
+			Environment: req.Environment,
+			ToolName:    req.ToolName,
+			HighRisk:    &writeAction,
+			Arguments:   req.Arguments,
+		})
+		if evalErr != nil {
+			return deny(fmt.Sprintf("policy re-evaluation failed at execution time (fail-safe): %v", evalErr))
+		}
+		snapshot["policy_decision"] = evalRes.Decision
+		if evalRes.Decision == PolicyEffectDeny {
+			return deny("policy now denies this call: " + evalRes.Reason)
+		}
+	}
+	g.recordApprovalReevalAudit(req, "success", snapshot)
+
 	res, err := p.Invoke(ctx, req)
 	res.TraceID = req.TraceID
 	if err != nil {
@@ -508,12 +740,40 @@ func (g *Gateway) ExecuteApproved(ctx context.Context, req CallRequest) CallResu
 			Message: err.Error(),
 			TraceID: req.TraceID,
 		}
+		res = g.sanitizer.SanitizeResult(res)
 		g.recordAudit(req, "approved_executed", "error", res, time.Since(start))
 		return res
 	}
 	res = g.sanitizer.SanitizeResult(res)
 	g.recordAudit(req, "approved_executed", "success", res, time.Since(start))
 	return res
+}
+
+// recordApprovalReevalAudit persists the approval-vs-execution snapshot so a
+// reviewer can see exactly which dimensions changed between review and run.
+func (g *Gateway) recordApprovalReevalAudit(req CallRequest, status string, snapshot map[string]any) {
+	if g.auditWriter == nil {
+		return
+	}
+	raw, _ := json.Marshal(snapshot)
+	kind := "mcp_tool"
+	if req.Provider != "" && req.Provider != "builtin_ops" {
+		kind = "upstream_mcp"
+	}
+	g.auditWriter.Enqueue(model.AuditLog{
+		TraceID:     req.TraceID,
+		Kind:        kind,
+		ActorType:   req.ActorType,
+		ActorID:     req.ActorID,
+		ActorName:   req.ActorName,
+		Provider:    req.Provider,
+		Action:      req.ToolName,
+		Decision:    "approved_reeval",
+		Status:      status,
+		ClientIP:    req.ClientIP,
+		RequestJSON: string(raw),
+		CreatedAt:   time.Now(),
+	})
 }
 
 func (g *Gateway) suspendForApproval(
@@ -664,6 +924,10 @@ func (g *Gateway) registerCoreTools() {
 		payload, _ := json.Marshal(callRes)
 		return mcp.NewToolResultText(string(payload)), nil
 	})
+	g.mu.Lock()
+	g.toolMeta["aegis_gateway_status"] = toolIndexEntry{Provider: "aegis_core", HighRisk: false}
+	g.toolMeta["approval_status"] = toolIndexEntry{Provider: "aegis_core", HighRisk: false}
+	g.mu.Unlock()
 }
 
 func extractIntArg(args map[string]any, key string) int {

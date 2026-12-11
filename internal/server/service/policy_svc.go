@@ -33,6 +33,7 @@ type PolicyView struct {
 	ProviderPattern string    `json:"provider_pattern"`
 	EnvPattern      string    `json:"env_pattern"`
 	ToolPattern     string    `json:"tool_pattern"`
+	RiskScope       string    `json:"risk_scope"`
 	CommandPrefixes []string  `json:"command_prefixes"`
 	TimeWindow      string    `json:"time_window"`
 	Effect          string    `json:"effect"`
@@ -49,6 +50,7 @@ type CreatePolicyRequest struct {
 	ProviderPattern string   `json:"provider_pattern"`
 	EnvPattern      string   `json:"env_pattern"`
 	ToolPattern     string   `json:"tool_pattern"`
+	RiskScope       string   `json:"risk_scope"`
 	CommandPrefixes []string `json:"command_prefixes"`
 	TimeWindow      string   `json:"time_window"`
 	Effect          string   `json:"effect"`
@@ -63,6 +65,7 @@ type UpdatePolicyRequest struct {
 	ProviderPattern string   `json:"provider_pattern"`
 	EnvPattern      string   `json:"env_pattern"`
 	ToolPattern     string   `json:"tool_pattern"`
+	RiskScope       string   `json:"risk_scope"`
 	CommandPrefixes []string `json:"command_prefixes"`
 	TimeWindow      string   `json:"time_window"`
 	Effect          string   `json:"effect"`
@@ -77,6 +80,7 @@ type DryRunPolicyRequest struct {
 	Provider    string         `json:"provider"`
 	Environment string         `json:"environment"`
 	ToolName    string         `json:"tool_name"`
+	HighRisk    *bool          `json:"high_risk,omitempty"`
 	Command     string         `json:"command"`
 	Arguments   map[string]any `json:"arguments"`
 	EvalTime    string         `json:"eval_time"` // Optional: "HH:MM" or RFC3339
@@ -170,7 +174,7 @@ func (s *PolicyService) Get(id uint) (*PolicyView, error) {
 
 // Create inserts a new Policy-as-Code rule and hot-reloads the memory cache.
 func (s *PolicyService) Create(req CreatePolicyRequest) (*PolicyView, error) {
-	row, err := buildPolicyModel(req.Name, req.Priority, req.ProviderPattern, req.EnvPattern, req.ToolPattern, req.CommandPrefixes, req.TimeWindow, req.Effect, req.DryRun, req.Enabled)
+	row, err := buildPolicyModel(req.Name, req.Priority, req.ProviderPattern, req.EnvPattern, req.ToolPattern, req.RiskScope, req.CommandPrefixes, req.TimeWindow, req.Effect, req.DryRun, req.Enabled)
 	if err != nil {
 		return nil, err
 	}
@@ -202,7 +206,7 @@ func (s *PolicyService) Update(id uint, req UpdatePolicyRequest) (*PolicyView, e
 		e := existing.Enabled
 		enabledPtr = &e
 	}
-	updated, err := buildPolicyModel(req.Name, req.Priority, req.ProviderPattern, req.EnvPattern, req.ToolPattern, req.CommandPrefixes, req.TimeWindow, req.Effect, req.DryRun, enabledPtr)
+	updated, err := buildPolicyModel(req.Name, req.Priority, req.ProviderPattern, req.EnvPattern, req.ToolPattern, req.RiskScope, req.CommandPrefixes, req.TimeWindow, req.Effect, req.DryRun, enabledPtr)
 	if err != nil {
 		return nil, err
 	}
@@ -212,6 +216,7 @@ func (s *PolicyService) Update(id uint, req UpdatePolicyRequest) (*PolicyView, e
 	existing.ProviderPattern = updated.ProviderPattern
 	existing.EnvPattern = updated.EnvPattern
 	existing.ToolPattern = updated.ToolPattern
+	existing.RiskScope = updated.RiskScope
 	existing.CommandPrefixes = updated.CommandPrefixes
 	existing.TimeWindow = updated.TimeWindow
 	existing.Effect = updated.Effect
@@ -312,6 +317,7 @@ func (s *PolicyService) DryRunEvaluate(ctx context.Context, req DryRunPolicyRequ
 		Provider:    strings.TrimSpace(req.Provider),
 		Environment: strings.TrimSpace(req.Environment),
 		ToolName:    strings.TrimSpace(req.ToolName),
+		HighRisk:    req.HighRisk,
 		Command:     strings.TrimSpace(req.Command),
 		Arguments:   req.Arguments,
 		EvalTime:    evalTime,
@@ -376,11 +382,12 @@ func (s *PolicyService) Evaluate(_ context.Context, req gateway.PolicyEvalReques
 	matched := make([]cachedPolicy, 0, 4)
 	matchedInfos := make([]gateway.MatchedPolicyInfo, 0, 4)
 
+	highRisk := req.IsHighRisk()
 	for _, cp := range snapshot {
 		if !cp.raw.Enabled {
 			continue
 		}
-		if matchesPolicy(cp, provider, env, tool, cmd, evalTime) {
+		if matchesPolicy(cp, provider, env, tool, highRisk, cmd, evalTime) {
 			matched = append(matched, cp)
 			matchedInfos = append(matchedInfos, toMatchedPolicyInfo(cp))
 		}
@@ -424,7 +431,7 @@ func (s *PolicyService) Evaluate(_ context.Context, req gateway.PolicyEvalReques
 		}
 	}
 
-	isProdAgent := strings.EqualFold(env, "prod") && (req.ActorType == "" || req.ActorType == "agent")
+	isProdHighRiskAgent := strings.EqualFold(env, "prod") && (req.ActorType == "" || req.ActorType == "agent") && highRisk
 
 	res = gateway.PolicyEvalResult{
 		MatchedRules: matchedInfos,
@@ -445,10 +452,10 @@ func (s *PolicyService) Evaluate(_ context.Context, req gateway.PolicyEvalReques
 			res.Reason = fmt.Sprintf("human approval required by policy %q (priority %d)", bestApproval.Name, bestApproval.Priority)
 		}
 
-	case isProdAgent:
+	case isProdHighRiskAgent:
 		// Hard defense-in-depth fallback even if the built-in row were somehow missing.
 		res.Decision = gateway.PolicyEffectRequireApproval
-		res.Reason = "production actions by AI agents always require human approval (built-in safety floor)"
+		res.Reason = "production write/high-risk actions by AI agents always require human approval (built-in safety floor)"
 
 	case bestAutoApprove != nil:
 		res.Decision = gateway.PolicyEffectAutoApprove
@@ -498,6 +505,7 @@ func buildPolicyModel(
 	providerPattern string,
 	envPattern string,
 	toolPattern string,
+	riskScope string,
 	commandPrefixes []string,
 	timeWindow string,
 	effect string,
@@ -523,6 +531,13 @@ func buildPolicyModel(
 	case gateway.PolicyEffectDeny, gateway.PolicyEffectRequireApproval, gateway.PolicyEffectAutoApprove:
 	default:
 		return model.ApprovalPolicy{}, fmt.Errorf("invalid effect %q (must be deny, require_approval, or auto_approve)", effect)
+	}
+
+	riskScope = strings.ToLower(strings.TrimSpace(riskScope))
+	switch riskScope {
+	case "", "*", "high_risk", "read_only":
+	default:
+		return model.ApprovalPolicy{}, fmt.Errorf("invalid risk_scope %q (must be *, high_risk, or read_only)", riskScope)
 	}
 
 	providerPattern = strings.TrimSpace(providerPattern)
@@ -560,6 +575,7 @@ func buildPolicyModel(
 		ProviderPattern: providerPattern,
 		EnvPattern:      envPattern,
 		ToolPattern:     toolPattern,
+		RiskScope:       riskScope,
 		CommandPrefixes: string(prefixesJSON),
 		TimeWindow:      timeWindow,
 		Effect:          effect,
@@ -586,7 +602,7 @@ func compilePolicy(r model.ApprovalPolicy) cachedPolicy {
 	return cp
 }
 
-func matchesPolicy(cp cachedPolicy, provider, env, tool, cmd string, evalTime time.Time) bool {
+func matchesPolicy(cp cachedPolicy, provider, env, tool string, highRisk bool, cmd string, evalTime time.Time) bool {
 	if !matchPatternList(cp.providerParts, provider) {
 		return false
 	}
@@ -596,6 +612,9 @@ func matchesPolicy(cp cachedPolicy, provider, env, tool, cmd string, evalTime ti
 	if !matchToolPatternList(cp.toolParts, provider, tool) {
 		return false
 	}
+	if !matchRiskScope(cp.raw.RiskScope, highRisk) {
+		return false
+	}
 	if len(cp.commandPrefixes) > 0 && !matchCommandPrefix(cp.commandPrefixes, cmd) {
 		return false
 	}
@@ -603,6 +622,19 @@ func matchesPolicy(cp cachedPolicy, provider, env, tool, cmd string, evalTime ti
 		return false
 	}
 	return true
+}
+
+func matchRiskScope(scope string, highRisk bool) bool {
+	switch strings.ToLower(strings.TrimSpace(scope)) {
+	case "", "*":
+		return true
+	case "high_risk":
+		return highRisk
+	case "read_only":
+		return !highRisk
+	default:
+		return false
+	}
 }
 
 func splitPatterns(raw string) []string {
@@ -771,6 +803,7 @@ func toPolicyView(r model.ApprovalPolicy) PolicyView {
 		ProviderPattern: r.ProviderPattern,
 		EnvPattern:      r.EnvPattern,
 		ToolPattern:     r.ToolPattern,
+		RiskScope:       r.RiskScope,
 		CommandPrefixes: parsePolicyPrefixes(r.CommandPrefixes),
 		TimeWindow:      r.TimeWindow,
 		Effect:          r.Effect,
@@ -790,6 +823,7 @@ func toMatchedPolicyInfo(cp cachedPolicy) gateway.MatchedPolicyInfo {
 		ProviderPattern: cp.raw.ProviderPattern,
 		EnvPattern:      cp.raw.EnvPattern,
 		ToolPattern:     cp.raw.ToolPattern,
+		RiskScope:       cp.raw.RiskScope,
 		CommandPrefixes: cp.commandPrefixes,
 		TimeWindow:      cp.raw.TimeWindow,
 		Effect:          cp.raw.Effect,

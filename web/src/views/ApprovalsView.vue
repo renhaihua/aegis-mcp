@@ -250,7 +250,7 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { onMounted, onUnmounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useMessage } from 'naive-ui'
 import { apiFetch } from '../api/client'
@@ -324,7 +324,9 @@ const envOptions = [
 const statusOptions = [
   { label: '全部状态', value: '' },
   { label: '待审批 (pending)', value: 'pending' },
+  { label: '执行中 (executing)', value: 'executing' },
   { label: '已批准 (approved)', value: 'approved' },
+  { label: '执行失败 (execution_failed)', value: 'execution_failed' },
   { label: '自动放行 (auto_approved)', value: 'auto_approved' },
   { label: '已驳回 (rejected)', value: 'rejected' },
   { label: '已过期 (expired)', value: 'expired' },
@@ -336,6 +338,7 @@ function countByStatus(st: string) {
 
 function statusTagType(st: string) {
   if (st === 'approved' || st === 'auto_approved') return 'success'
+  if (st === 'executing') return 'info'
   if (st === 'pending') return 'warning'
   return 'error'
 }
@@ -343,7 +346,9 @@ function statusTagType(st: string) {
 function statusLabel(st: string) {
   const map: Record<string, string> = {
     pending: '待审批',
+    executing: '执行中',
     approved: '已批准',
+    execution_failed: '执行失败',
     auto_approved: '自动放行',
     rejected: '已驳回',
     expired: '已过期',
@@ -385,8 +390,30 @@ function applySearch() {
   applyFilters()
 }
 
-async function fetchApprovals() {
-  loading.value = true
+let pollTimer: number | null = null
+const deepLinkID = ref<number | null>(null)
+const deepLinkAction = ref<'approve' | 'reject' | null>(null)
+
+function stopPolling() {
+  if (pollTimer !== null) {
+    window.clearInterval(pollTimer)
+    pollTimer = null
+  }
+}
+
+function syncPolling() {
+  const hasExecuting = items.value.some((i) => i.status === 'executing')
+  if (hasExecuting && pollTimer === null) {
+    pollTimer = window.setInterval(() => {
+      fetchApprovals(true)
+    }, 3000)
+  } else if (!hasExecuting) {
+    stopPolling()
+  }
+}
+
+async function fetchApprovals(silent = false) {
+  if (!silent) loading.value = true
   try {
     const params = new URLSearchParams()
     if (statusFilter.value) params.set('status', statusFilter.value)
@@ -398,10 +425,11 @@ async function fetchApprovals() {
     const resp = await apiFetch<{ items: ApprovalItem[]; total: number }>(`/api/approvals?${params.toString()}`)
     items.value = resp.items || []
     total.value = resp.total || 0
+    syncPolling()
   } catch (err: any) {
-    message.error(err?.message || '加载审批列表失败')
+    if (!silent) message.error(err?.message || '加载审批列表失败')
   } finally {
-    loading.value = false
+    if (!silent) loading.value = false
   }
 }
 
@@ -416,6 +444,39 @@ function restoreFromURL() {
   if (typeof q.page === 'string') {
     const n = Number(q.page)
     if (Number.isFinite(n) && n > 0) page.value = n
+  }
+  if (typeof q.id === 'string') {
+    const idNum = Number(q.id)
+    if (Number.isFinite(idNum) && idNum > 0) {
+      deepLinkID.value = idNum
+      if (q.action === 'approve' || q.action === 'reject') {
+        deepLinkAction.value = q.action
+      }
+    }
+  }
+}
+
+async function handleDeepLink() {
+  if (!deepLinkID.value) return
+  const targetId = deepLinkID.value
+  const action = deepLinkAction.value
+  deepLinkID.value = null
+  deepLinkAction.value = null
+  try {
+    const resp = await apiFetch<{ data: ApprovalItem }>(`/api/approvals/${targetId}`)
+    const item = resp.data
+    if (item.status === 'pending' && action) {
+      openReviewModal(item, action === 'approve' ? 'approved' : 'rejected')
+    } else {
+      await openReplayDrawer(item)
+      if (action && item.status !== 'pending') {
+        message.info(`审批单 #${item.id} 当前状态为「${statusLabel(item.status)}」，已为你打开回放详情`)
+      }
+    }
+  } catch (err: any) {
+    message.error(err?.message || `加载审批单 #${targetId} 失败`)
+  } finally {
+    syncURL()
   }
 }
 
@@ -434,7 +495,7 @@ async function submitReview() {
       method: 'POST',
       body: JSON.stringify({ decision: reviewDecision.value, note: reviewNote.value.trim() }),
     })
-    message.success(reviewDecision.value === 'approved' ? '已批准并恢复执行' : '已驳回审批单')
+    message.success(reviewDecision.value === 'approved' ? '已批准，后台正在异步恢复执行' : '已驳回审批单')
     showReviewModal.value = false
     await fetchApprovals()
   } catch (err: any) {
@@ -459,8 +520,11 @@ async function openReplayDrawer(item: ApprovalItem) {
   }
 }
 
-onMounted(() => {
+onMounted(async () => {
   restoreFromURL()
-  fetchApprovals()
+  await fetchApprovals()
+  await handleDeepLink()
 })
+
+onUnmounted(stopPolling)
 </script>

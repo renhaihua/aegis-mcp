@@ -89,7 +89,11 @@ func (p *OpsProvider) Invoke(ctx context.Context, req gateway.CallRequest) (gate
 		if pid == 0 {
 			return gateway.CallResult{Code: "error", Message: "pipeline_id or pipeline_name is required"}, nil
 		}
-		res, err := p.pipelineSvc.Run(ctx, pid, argStr(args, "branch"), "agent", req.ActorName)
+		trigger := "agent"
+		if strings.EqualFold(req.ActorType, "user") {
+			trigger = "manual"
+		}
+		res, err := p.pipelineSvc.Run(ctx, pid, argStr(args, "branch"), trigger, req.ActorName)
 		if err != nil {
 			return gateway.CallResult{}, err
 		}
@@ -122,6 +126,19 @@ func (p *OpsProvider) Invoke(ctx context.Context, req gateway.CallRequest) (gate
 			return gateway.CallResult{}, err
 		}
 		return gateway.CallResult{Code: "ok", Data: items}, nil
+
+	case "pipeline_continue":
+		// Internal, non-MCP-exposed action used by the REST facade so that
+		// resuming a paused batch rollout is governed by the same pipeline.
+		hid := uint(argInt(args, "history_id"))
+		if hid == 0 {
+			return gateway.CallResult{Code: "error", Message: "history_id is required"}, nil
+		}
+		res, err := p.pipelineSvc.ContinueBatch(ctx, hid)
+		if err != nil {
+			return gateway.CallResult{}, err
+		}
+		return gateway.CallResult{Code: "ok", Message: "batch continued", Data: res}, nil
 
 	case "pipeline_rollback":
 		pid := uint(argInt(args, "pipeline_id"))

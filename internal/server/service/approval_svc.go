@@ -48,6 +48,7 @@ type ApprovalService struct {
 	db          *gorm.DB
 	gw          *gateway.Gateway
 	settingsSvc *SettingsService
+	runner      *AsyncRunner
 	nowFunc     func() time.Time
 }
 
@@ -56,8 +57,24 @@ func NewApprovalService(db *gorm.DB, gw *gateway.Gateway, settingsSvc *SettingsS
 		db:          db,
 		gw:          gw,
 		settingsSvc: settingsSvc,
+		runner:      NewAsyncRunner(context.Background(), 16, 10*time.Minute),
 		nowFunc:     time.Now,
 	}
+}
+
+// SetAsyncRunner replaces the background runner (used to bind lifecycle to server shutdown ctx).
+func (s *ApprovalService) SetAsyncRunner(r *AsyncRunner) {
+	if r != nil {
+		s.runner = r
+	}
+}
+
+// WaitForPendingExecutions waits until all in-flight asynchronous approval executions finish.
+func (s *ApprovalService) WaitForPendingExecutions(ctx context.Context) error {
+	if s == nil || s.runner == nil {
+		return nil
+	}
+	return s.runner.Wait(ctx)
 }
 
 // CreatePending persists a new pending ApprovalRequest when Gateway intercepts a call.
@@ -223,8 +240,10 @@ func (s *ApprovalService) Get(id uint) (*ApprovalView, error) {
 }
 
 // Review approves or rejects a pending approval request.
-// On approval, it resumes tool execution via Gateway.ExecuteApproved and persists the result to ResultNote.
-func (s *ApprovalService) Review(ctx context.Context, id uint, reviewerID uint, decision, note, source string) (*ApprovalView, error) {
+// On approval, it claims the request (pending -> executing), persists the
+// decision immediately, and dispatches Gateway.ExecuteApproved asynchronously so
+// long-running commands/pipelines never hit HTTP WriteTimeout.
+func (s *ApprovalService) Review(_ context.Context, id uint, reviewerID uint, decision, note, source string) (*ApprovalView, error) {
 	decision = strings.ToLower(strings.TrimSpace(decision))
 	if decision != "approved" && decision != "rejected" {
 		return nil, ErrInvalidReviewAction
@@ -261,32 +280,25 @@ func (s *ApprovalService) Review(ctx context.Context, id uint, reviewerID uint, 
 		return nil, ErrApprovalNotPending
 	}
 
-	row.Status = decision
 	row.ReviewedBy = reviewerID
 	row.ReviewNote = strings.TrimSpace(note)
 	row.DecisionSource = source
 
-	if decision == "approved" && s.gw != nil {
-		var args map[string]any
-		_ = json.Unmarshal([]byte(row.ArgumentsJSON), &args)
-		execRes := s.gw.ExecuteApproved(ctx, gateway.CallRequest{
-			TraceID:     row.TraceID,
-			ApprovalID:  row.ID,
-			ActorType:   row.ActorType,
-			ActorID:     row.ActorID,
-			ActorName:   row.ActorName,
-			Provider:    row.Provider,
-			Environment: row.Environment,
-			ToolName:    row.ToolName,
-			Arguments:   args,
-		})
-		resBytes, _ := json.Marshal(execRes)
-		row.ResultNote = string(resBytes)
-		if execRes.Code == "error" || execRes.Code == "denied" {
-			row.Status = "execution_failed"
+	if decision == "rejected" || s.gw == nil {
+		row.Status = decision
+		if err := s.db.Save(&row).Error; err != nil {
+			return nil, err
 		}
+		views := s.enrichViews([]model.ApprovalRequest{row})
+		reviewerName := views[0].ReviewerName
+		if reviewerName == "" {
+			reviewerName = fmt.Sprintf("user#%d", reviewerID)
+		}
+		s.notifyIMStatusAsync(row.ID, decision, reviewerName)
+		return &views[0], nil
 	}
 
+	row.Status = "executing"
 	if err := s.db.Save(&row).Error; err != nil {
 		return nil, err
 	}
@@ -295,7 +307,48 @@ func (s *ApprovalService) Review(ctx context.Context, id uint, reviewerID uint, 
 	if reviewerName == "" {
 		reviewerName = fmt.Sprintf("user#%d", reviewerID)
 	}
-	s.notifyIMStatusAsync(row.ID, decision, reviewerName)
+
+	var args map[string]any
+	_ = json.Unmarshal([]byte(row.ArgumentsJSON), &args)
+	callReq := gateway.CallRequest{
+		TraceID:     row.TraceID,
+		ApprovalID:  row.ID,
+		ActorType:   row.ActorType,
+		ActorID:     row.ActorID,
+		ActorName:   row.ActorName,
+		Provider:    row.Provider,
+		Environment: row.Environment,
+		ToolName:    row.ToolName,
+		Arguments:   args,
+	}
+	// For agent approvals ActorID is the AgentToken ID; carry it so
+	// Gateway.ExecuteApproved can re-verify the credential before execution.
+	if strings.EqualFold(row.ActorType, "agent") {
+		callReq.TokenID = row.ActorID
+	}
+	approvalID := row.ID
+	runner := s.runner
+	if runner == nil {
+		runner = NewAsyncRunner(context.Background(), 16, 10*time.Minute)
+	}
+	runner.Submit(fmt.Sprintf("approval-%d", approvalID), func(execCtx context.Context) {
+		execRes := s.gw.ExecuteApproved(execCtx, callReq)
+		resBytes, _ := json.Marshal(execRes)
+		finalStatus := "approved"
+		if execRes.Code == "error" || execRes.Code == "denied" {
+			finalStatus = "execution_failed"
+		}
+		if err := s.db.Model(&model.ApprovalRequest{}).
+			Where("id = ? AND status = ?", approvalID, "executing").
+			Updates(map[string]any{
+				"status":      finalStatus,
+				"result_note": string(resBytes),
+			}).Error; err != nil {
+			log.Printf("[approval-exec] persist final status for approval #%d failed: %v", approvalID, err)
+		}
+		s.notifyIMStatusAsync(approvalID, finalStatus, reviewerName)
+	})
+
 	return &views[0], nil
 }
 
@@ -329,7 +382,7 @@ func (s *ApprovalService) RecoverInterrupted(olderThan time.Duration) (int64, er
 // ctx is cancelled. It also performs one recovery pass at startup.
 func (s *ApprovalService) StartExpiryWorker(ctx context.Context) {
 	go func() {
-		_, _ = s.RecoverInterrupted(10 * time.Minute)
+		_, _ = s.RecoverInterrupted(1 * time.Second)
 		ticker := time.NewTicker(1 * time.Minute)
 		defer ticker.Stop()
 		for {
@@ -381,33 +434,46 @@ func (s *ApprovalService) enrichViews(rows []model.ApprovalRequest) []ApprovalVi
 }
 
 func (s *ApprovalService) activeIMAdapters() []im.Adapter {
-	if s.settingsSvc == nil {
+	return activeIMAdaptersForSettings(s.settingsSvc)
+}
+
+func activeIMAdaptersForSettings(settingsSvc *SettingsService) []im.Adapter {
+	if settingsSvc == nil {
 		return nil
 	}
-	cfg, err := s.settingsSvc.Load()
+	cfg, err := settingsSvc.Load()
 	if err != nil {
 		return nil
 	}
 	var adapters []im.Adapter
 	if cfg.IM.Feishu.Enabled && strings.TrimSpace(cfg.IM.Feishu.WebhookURL) != "" {
 		adapters = append(adapters, im.NewFeishuAdapter(im.ChannelConfig{
-			WebhookURL: cfg.IM.Feishu.WebhookURL,
-			AppKey:     cfg.IM.Feishu.AppKey,
-			AppSecret:  cfg.IM.Feishu.AppSecret,
+			WebhookURL:        cfg.IM.Feishu.WebhookURL,
+			AppKey:            cfg.IM.Feishu.AppKey,
+			AppSecret:         cfg.IM.Feishu.AppSecret,
+			CallbackMode:      cfg.IM.Feishu.CallbackMode,
+			VerificationToken: cfg.IM.Feishu.VerificationToken,
+			EncryptKey:        cfg.IM.Feishu.EncryptKey,
 		}))
 	}
 	if cfg.IM.DingTalk.Enabled && strings.TrimSpace(cfg.IM.DingTalk.WebhookURL) != "" {
 		adapters = append(adapters, im.NewDingTalkAdapter(im.ChannelConfig{
-			WebhookURL: cfg.IM.DingTalk.WebhookURL,
-			AppKey:     cfg.IM.DingTalk.AppKey,
-			AppSecret:  cfg.IM.DingTalk.AppSecret,
+			WebhookURL:        cfg.IM.DingTalk.WebhookURL,
+			AppKey:            cfg.IM.DingTalk.AppKey,
+			AppSecret:         cfg.IM.DingTalk.AppSecret,
+			CallbackMode:      cfg.IM.DingTalk.CallbackMode,
+			VerificationToken: cfg.IM.DingTalk.VerificationToken,
+			EncryptKey:        cfg.IM.DingTalk.EncryptKey,
 		}))
 	}
 	if cfg.IM.WeCom.Enabled && strings.TrimSpace(cfg.IM.WeCom.WebhookURL) != "" {
 		adapters = append(adapters, im.NewWeComAdapter(im.ChannelConfig{
-			WebhookURL: cfg.IM.WeCom.WebhookURL,
-			AppKey:     cfg.IM.WeCom.AppKey,
-			AppSecret:  cfg.IM.WeCom.AppSecret,
+			WebhookURL:        cfg.IM.WeCom.WebhookURL,
+			AppKey:            cfg.IM.WeCom.AppKey,
+			AppSecret:         cfg.IM.WeCom.AppSecret,
+			CallbackMode:      cfg.IM.WeCom.CallbackMode,
+			VerificationToken: cfg.IM.WeCom.VerificationToken,
+			EncryptKey:        cfg.IM.WeCom.EncryptKey,
 		}))
 	}
 	return adapters
@@ -422,6 +488,14 @@ func (s *ApprovalService) notifyIMPendingAsync(row model.ApprovalRequest, reason
 	if len(summary) > 240 {
 		summary = summary[:240] + "..."
 	}
+	consoleURL := ""
+	if s.settingsSvc != nil {
+		if cfg, err := s.settingsSvc.Load(); err == nil {
+			consoleURL = s.settingsSvc.ResolveConsoleURL(cfg)
+		} else {
+			consoleURL = s.settingsSvc.ResolveConsoleURL(nil)
+		}
+	}
 	card := im.ApprovalCard{
 		ApprovalID:  row.ID,
 		TraceID:     row.TraceID,
@@ -431,7 +505,7 @@ func (s *ApprovalService) notifyIMPendingAsync(row model.ApprovalRequest, reason
 		ToolName:    row.ToolName,
 		Summary:     summary,
 		RiskNotice:  reason,
-		ConsoleURL:  "http://127.0.0.1:8080",
+		ConsoleURL:  consoleURL,
 	}
 	for _, ad := range adapters {
 		adapter := ad

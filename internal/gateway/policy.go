@@ -19,9 +19,19 @@ type PolicyEvalRequest struct {
 	Provider    string         `json:"provider"`
 	Environment string         `json:"environment"`
 	ToolName    string         `json:"tool_name"`
+	HighRisk    *bool          `json:"high_risk,omitempty"`
 	Command     string         `json:"command,omitempty"`
 	Arguments   map[string]any `json:"arguments,omitempty"`
 	EvalTime    time.Time      `json:"eval_time,omitempty"`
+}
+
+// IsHighRisk returns whether the evaluated tool call is high-risk/write.
+// Defaults to true (fail-closed) when HighRisk is omitted.
+func (r PolicyEvalRequest) IsHighRisk() bool {
+	if r.HighRisk == nil {
+		return true
+	}
+	return *r.HighRisk
 }
 
 // MatchedPolicyInfo summarizes a single rule that matched a PolicyEvalRequest.
@@ -33,6 +43,7 @@ type MatchedPolicyInfo struct {
 	ProviderPattern string   `json:"provider_pattern"`
 	EnvPattern      string   `json:"env_pattern"`
 	ToolPattern     string   `json:"tool_pattern"`
+	RiskScope       string   `json:"risk_scope,omitempty"`
 	CommandPrefixes []string `json:"command_prefixes"`
 	TimeWindow      string   `json:"time_window"`
 	Effect          string   `json:"effect"`

@@ -83,6 +83,16 @@ func TestExecHandler(t *testing.T) {
 	if rr := doJSON(t, h.HandleExec, http.MethodPost, "/api/exec", map[string]any{"command": "echo hi", "work_dir": "/etc"}); rr.Code != http.StatusForbidden {
 		t.Fatalf("bad workdir: %d", rr.Code)
 	}
+	if rr := doJSON(t, h.HandleExec, http.MethodPost, "/api/exec", map[string]any{"command": "cat /etc/hosts"}); rr.Code != http.StatusForbidden {
+		t.Fatalf("path bypass cat /etc/hosts: expected 403, got %d %s", rr.Code, rr.Body.String())
+	}
+	allowedFile := filepath.Join(dir, "ok.txt")
+	if err := os.WriteFile(allowedFile, []byte("hello-agent\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if rr := doJSON(t, h.HandleExec, http.MethodPost, "/api/exec", map[string]any{"command": "cat " + allowedFile}); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "hello-agent") {
+		t.Fatalf("allowed cat: %d %s", rr.Code, rr.Body.String())
+	}
 	rr := doJSON(t, h.HandleExec, http.MethodPost, "/api/exec", map[string]any{"command": "echo hi", "work_dir": dir, "timeout": 0})
 	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "hi") {
 		t.Fatalf("exec ok: %d %s", rr.Code, rr.Body.String())

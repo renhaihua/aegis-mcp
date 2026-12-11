@@ -336,8 +336,10 @@
             <n-input v-model:value="pipelineForm.name" placeholder="orders-test-deploy" />
           </div>
           <div>
-            <label class="block text-xs text-slate-300 mb-1">环境</label>
-            <n-select v-model:value="pipelineForm.environment" :options="envOptions" />
+            <label class="block text-xs text-slate-300 mb-1">环境（由目标节点自动推导）</label>
+            <div class="h-8 flex items-center">
+              <n-tag size="small" :bordered="false" :type="envTagType(derivedPipelineEnv)">{{ derivedPipelineEnv }}</n-tag>
+            </div>
           </div>
         </div>
         <div class="grid grid-cols-2 gap-3">
@@ -452,13 +454,35 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useMessage } from 'naive-ui'
 import { apiFetch } from '../api/client'
 
 const message = useMessage()
 const activeTab = ref('nodes')
 const submitting = ref(false)
+
+// The backend derives a pipeline's environment from its target nodes; the UI
+// mirrors that rule so operators see the authoritative value before saving.
+const envRank: Record<string, number> = {
+  dev: 20, development: 20, test: 50, testing: 50, uat: 60, pre: 65, preprod: 65,
+  staging: 80, stage: 80, prod: 100, production: 100,
+}
+const derivedPipelineEnv = computed(() => {
+  let best = ''
+  let rank = -1
+  for (const id of pipelineForm.value.target_node_ids) {
+    const node = nodes.value.find((n: any) => n.id === id)
+    if (!node) continue
+    const env = String(node.environment || '').toLowerCase()
+    const r = envRank[env] ?? 70
+    if (r > rank) {
+      rank = r
+      best = env
+    }
+  }
+  return best || 'test'
+})
 
 // Nodes
 const nodes = ref<any[]>([])
@@ -770,7 +794,6 @@ async function handleCreatePipeline() {
       method: isEdit ? 'PUT' : 'POST',
       body: JSON.stringify({
         name: pipelineForm.value.name,
-        environment: pipelineForm.value.environment,
         repository_id: pipelineForm.value.repository_id || 0,
         build_node_id: pipelineForm.value.build_node_id || 0,
         target_node_ids_json: JSON.stringify(pipelineForm.value.target_node_ids),
@@ -795,7 +818,11 @@ async function runPipeline(pl: any) {
   runningPipelineId.value = pl.id
   try {
     const resp = await apiFetch<{ data: any }>(`/api/pipelines/${pl.id}/run`, { method: 'POST', body: JSON.stringify({}) })
-    message.info(`流水线执行结束：${resp.data?.history?.status || 'done'}`)
+    if (resp.data?.code === 'approval_required') {
+      message.info(`已提交人工审批（#${resp.data.approval_id}），审批通过后自动执行`)
+    } else {
+      message.info(`流水线执行结束：${resp.data?.history?.status || 'done'}`)
+    }
     await fetchHistories()
   } catch (err: any) {
     message.error(err?.message || '执行失败')
@@ -817,11 +844,15 @@ async function openArtifactsModal(pl: any) {
 async function rollbackArtifact(a: any) {
   if (!activePipeline.value) return
   try {
-    await apiFetch(`/api/pipelines/${activePipeline.value.id}/rollback`, {
+    const resp = await apiFetch<{ data: any }>(`/api/pipelines/${activePipeline.value.id}/rollback`, {
       method: 'POST',
       body: JSON.stringify({ artifact_id: a.id }),
     })
-    message.success('回滚执行完成')
+    if (resp.data?.code === 'approval_required') {
+      message.info(`回滚已提交人工审批（#${resp.data.approval_id}），审批通过后自动执行`)
+    } else {
+      message.success('回滚执行完成')
+    }
     showArtifacts.value = false
     await fetchHistories()
   } catch (err: any) {
@@ -835,8 +866,12 @@ async function openHistoryDetail(h: any) {
 }
 async function continueBatch(h: any) {
   try {
-    await apiFetch(`/api/deploy-histories/${h.id}/continue`, { method: 'POST' })
-    message.success('已续跑下一批节点')
+    const resp = await apiFetch<{ data: any }>(`/api/deploy-histories/${h.id}/continue`, { method: 'POST' })
+    if (resp.data?.code === 'approval_required') {
+      message.info(`续跑已提交人工审批（#${resp.data.approval_id}），审批通过后自动执行`)
+    } else {
+      message.success('已续跑下一批节点')
+    }
     await fetchHistories()
   } catch (err: any) {
     message.error(err?.message || '续跑失败')

@@ -230,16 +230,15 @@ func TestUpstreamDiscoverAndProvider(t *testing.T) {
 		t.Fatalf("call result: %#v", res)
 	}
 
-	provider := &UpstreamProxyProvider{
-		serverName:  "ext",
-		endpoint:    srv.URL,
-		environment: "prod",
-		tools: []model.UpstreamMCPTool{
-			{FullName: "ext__lookup", Description: "look up", Enabled: true, SchemaJSON: `{"type":"object"}`},
-			{FullName: "ext__disabled", Enabled: false},
+	provider := NewUpstreamProxyProvider(
+		model.UpstreamMCPServer{Name: "ext", Endpoint: srv.URL, Environment: "prod"},
+		nil,
+		[]model.UpstreamMCPTool{
+			{FullName: "ext__lookup", Original: "lookup", Description: "look up", Enabled: true, PinStatus: "approved", PinnedHash: "h1", SchemaJSON: `{"type":"object"}`},
+			{FullName: "ext__disabled", Original: "disabled", Enabled: false},
 		},
-		client: client,
-	}
+	)
+	provider.client = client
 	if provider.Name() != "ext" {
 		t.Fatal("provider name")
 	}

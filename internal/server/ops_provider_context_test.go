@@ -28,7 +28,13 @@ func newOpsTestProvider(t *testing.T, ac *agent_client.Client) (*OpsProvider, *m
 	if err := db.Create(&node).Error; err != nil {
 		t.Fatalf("create node: %v", err)
 	}
-	pipeline := model.DeployPipeline{Name: "payments-api", Environment: "prod", TargetNodeIDsJSON: "[1,1,2]", RepositoryID: 1}
+	node2 := model.Node{Name: "test-1", Host: "127.0.0.2", Port: 9100, Environment: "test", Token: "node-token-0123456789abcdef0123456789"}
+	if err := db.Create(&node2).Error; err != nil {
+		t.Fatalf("create node2: %v", err)
+	}
+	// The stored environment is deliberately under-reported ("dev") to prove the
+	// authoritative context is derived from the target nodes (which include prod).
+	pipeline := model.DeployPipeline{Name: "payments-api", Environment: "dev", TargetNodeIDsJSON: "[1,1,2]", RepositoryID: 1}
 	if err := db.Create(&pipeline).Error; err != nil {
 		t.Fatalf("create pipeline: %v", err)
 	}

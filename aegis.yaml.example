@@ -9,7 +9,14 @@ server:
   web_port: 8080           # Web 控制台与 REST API 端口
   mcp_port: 9090           # 统一 MCP 网关端口（Streamable HTTP + SSE）
   admin_token: ""          # 留空首次启动自动生成并持久化到数据库
+  public_url: ""           # 外部访问地址（如 https://aegis.corp.internal），用于 IM 审批卡片深链（可用 AEGIS_PUBLIC_URL 覆盖）
   allow_local_build: false # 服务端本地构建（BuildNodeID=0）默认关闭；生产应使用远程构建 Agent 节点
+  upstream_drift_interval_sec: 300 # 上游 MCP 工具指纹漂移巡检周期（秒，<=0 关闭）
+
+# 若需纳管内网/本地部署的 Upstream MCP Server，可通过环境变量放行私网出站：
+#   export AEGIS_ALLOW_PRIVATE_UPSTREAM=true
+#   # 或仅放行指定内网域名/IP：
+#   export AEGIS_UPSTREAM_ALLOWED_HOSTS=mcp-internal.corp,10.0.1.50
 
 database:
   driver: sqlite           # sqlite（默认） | postgres
