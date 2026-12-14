@@ -37,8 +37,23 @@ jobs:
 
       - name: Package offline release artifacts
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          ./deploy/package.sh
+          VERSION="${GITHUB_REF_NAME#v}" ./deploy/package.sh
+
+      - name: Verify release artifacts
+        run: |
+          set -euo pipefail
+          cd dist
+          # 校验和对得上（package.sh 同时产出标准命名的 SHA256SUMS）
+          sha256sum -c SHA256SUMS
+          # 每个架构包都必须同时含 server / agent / 安装脚本 / 配置模板
+          for f in aegis-mcp-*-linux-*.tar.gz; do
+            listing="$(tar -tzf "$f")"
+            for member in "aegis-server" "aegis-agent" "install.sh" "config/aegis.yaml" "config/aegis-agent.yaml" "VERSION"; do
+              printf '%s\n' "$listing" | grep -q "/${member}\$" \
+                || { echo "::error::$f 缺少 ${member}"; exit 1; }
+            done
+            echo "OK  $f 结构完整"
+          done
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -47,3 +62,4 @@ jobs:
           files: |
             dist/*.tar.gz
             dist/SHA256SUMS
+            dist/*-checksums.txt
