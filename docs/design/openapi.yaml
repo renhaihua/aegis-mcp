@@ -423,23 +423,48 @@ paths:
   /api/pipelines/{id}/run:
     post:
       tags: [Ops & Deploy]
-      summary: 执行流水线（构建-上传-重启-探活-日志提取）
+      summary: 异步执行流水线（构建-上传-重启-探活-日志提取）
+      description: 立即入队并返回 history_id；通过对 /api/deploy-histories/{id} 轮询获取终态。同一 idempotency_key 重试不会重复部署，流水线已有执行中任务时返回 409 busy。
       parameters:
         - in: path
           name: id
           required: true
           schema: { type: integer }
-      responses: { "200": { description: 执行结果 } }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                branch: { type: string, description: 构建分支 }
+                idempotency_key: { type: string, description: 去重键（重试返回同一 history_id） }
+                wait_seconds: { type: integer, minimum: 0, maximum: 30, description: 可选阻塞等待秒数，默认 0 立即返回 }
+      responses:
+        "202": { description: 已入队（code=accepted，含 history_id）或已进入人工审批 }
+        "409": { description: 流水线已有执行中的任务（code=busy，返回当前 history_id） }
   /api/pipelines/{id}/rollback:
     post:
       tags: [Ops & Deploy]
-      summary: SHA256 校验一键回滚
+      summary: SHA256 校验一键回滚（异步）
       parameters:
         - in: path
           name: id
           required: true
           schema: { type: integer }
-      responses: { "200": { description: 回滚结果 } }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                artifact_id: { type: integer, description: 目标制品版本，省略时使用最新版本 }
+                idempotency_key: { type: string }
+                wait_seconds: { type: integer, minimum: 0, maximum: 30 }
+      responses:
+        "202": { description: 回滚已入队（code=accepted，含 history_id）或已进入人工审批 }
+        "409": { description: 流水线已有执行中的任务（code=busy） }
   /api/deploy-histories:
     get:
       tags: [Ops & Deploy]

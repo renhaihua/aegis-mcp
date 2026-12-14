@@ -156,10 +156,10 @@ claude mcp add --transport sse aegis http://localhost:9090/sse \
 | 工具 | 风险 | 说明 |
 |---|---|---|
 | `pipeline_list` | 低 | 列出全部部署流水线 |
-| `pipeline_run` | 高 | 构建 → 分片上传 → 重启 → 健康探活，失败自动回传关键报错日志 |
-| `pipeline_status` | 低 | 查询某次部署历史的阶段状态与各节点日志 |
+| `pipeline_run` | 高 | 构建 → 分片上传 → 重启 → 健康探活，失败自动回传关键报错日志；**异步**返回 `accepted` + `history_id` |
+| `pipeline_status` | 低 | 查询某次部署历史的阶段状态与各节点日志（异步执行的轮询入口） |
 | `deploy_history` | 低 | 列出某流水线的最近部署历史 |
-| `pipeline_rollback` | 高 | SHA256 校验后回滚到已归档的产物版本 |
+| `pipeline_rollback` | 高 | SHA256 校验后回滚到已归档的产物版本；同样**异步**返回 `accepted` + `history_id` |
 | `node_list` | 低 | 列出全部纳管的 aegis-agent 节点 |
 | `node_status` | 低 | 检查目标节点存活与能力 |
 | `repo_list` | 低 | 列出已配置的 Git 仓库 |
@@ -173,8 +173,8 @@ claude mcp add --transport sse aegis http://localhost:9090/sse \
 典型参数：
 
 ```jsonc
-// pipeline_run：pipeline_id 或 pipeline_name + 可选 branch
-{"pipeline_name": "order-service", "branch": "main"}
+// pipeline_run：pipeline_id 或 pipeline_name + 可选 branch / idempotency_key / wait_seconds
+{"pipeline_name": "order-service", "branch": "main", "idempotency_key": "req-20261212-001"}
 
 // execute_command：node_id 或 node_name + command + 可选 work_dir/timeout
 {"node_name": "node1", "command": "systemctl restart order-service", "timeout": 30}
@@ -185,6 +185,37 @@ claude mcp add --transport sse aegis http://localhost:9090/sse \
 // approval_status：approval_id
 {"approval_id": 42}
 ```
+
+#### 5.2.1 异步执行契约（重要）
+
+`pipeline_run` / `pipeline_rollback` **不再同步阻塞**：调用会立即返回，部署在后台执行。
+
+```jsonc
+// 立即返回（默认 wait_seconds=0）
+{
+  "code": "accepted",
+  "message": "pipeline run accepted (history_id=7, status=queued); poll pipeline_status with this history_id for the result",
+  "data": {"pipeline_id": 2, "history_id": 7, "status": "queued"}
+}
+```
+
+轮询方式：
+
+```jsonc
+{"name": "pipeline_status", "arguments": {"history_id": 7}}
+// data.history.status: queued | running | paused | success | failed
+// 失败时 data.failure_logs 直接包含构建/启动关键报错片段
+```
+
+约定与保障：
+
+| 场景 | 行为 |
+|---|---|
+| 网络重试 | 带同一 `idempotency_key` 重试返回**同一** `history_id`（`deduplicated: true`），不会重复部署 |
+| 流水线已有执行中的任务 | 返回 `code: "busy"` + 当前 `history_id`，不会并行部署同一流水线 |
+| 简单客户端兼容 | 传 `wait_seconds`（0–30）可阻塞等待终态；超时仍返回 `accepted`，继续轮询即可 |
+| 审批通过后 | `approval_status` 显示 `approved` 仅代表**已入队**，部署结果请查 `pipeline_status` |
+| 服务重启 | 重启时 `queued/running` 会被标记为 `failed` 并写明原因，不会留下幽灵任务；重新触发即可 |
 
 > 当前版本**不暴露** `mysql_query`：尚无数据源执行链路，暴露它会让 AI 误判可用能力（AUD-05）。待数据源能力落地后才会注册到 `tools/list`。
 

@@ -97,9 +97,17 @@ func writeExecutionResult(c *gin.Context, res gateway.CallResult) {
 	if res.Data != nil && res.Code != "ok" {
 		payload["result"] = res.Data
 	}
+	if id := historyIDFromData(res.Data); id > 0 {
+		payload["history_id"] = id
+	}
 	switch res.Code {
 	case "ok":
 		c.JSON(http.StatusOK, gin.H{"data": res.Data, "trace_id": res.TraceID})
+	case "accepted":
+		// The run is queued; the caller polls /api/deploy-histories/:id.
+		c.JSON(http.StatusAccepted, gin.H{"data": payload, "trace_id": res.TraceID})
+	case "busy":
+		c.JSON(http.StatusConflict, gin.H{"error": res.Message, "data": payload, "trace_id": res.TraceID})
 	case "approval_required":
 		c.JSON(http.StatusAccepted, gin.H{"data": payload})
 	case "denied":
@@ -109,6 +117,35 @@ func writeExecutionResult(c *gin.Context, res gateway.CallResult) {
 	default:
 		c.JSON(http.StatusBadRequest, gin.H{"error": res.Message, "data": payload})
 	}
+}
+
+// historyIDFromData extracts the deploy history id from the various result
+// shapes an accepted/queued pipeline call can return.
+func historyIDFromData(data any) uint {
+	switch v := data.(type) {
+	case *service.PipelineAccepted:
+		if v != nil {
+			return v.HistoryID
+		}
+	case service.PipelineAccepted:
+		return v.HistoryID
+	case *service.DeployRunResult:
+		if v != nil {
+			return v.History.ID
+		}
+	case map[string]any:
+		switch id := v["history_id"].(type) {
+		case uint:
+			return id
+		case int:
+			return uint(id)
+		case int64:
+			return uint(id)
+		case float64:
+			return uint(id)
+		}
+	}
+	return 0
 }
 
 // ---- Repositories ----
@@ -124,6 +161,11 @@ type repositoryRequest struct {
 	BuildType       string `json:"build_type"`
 	BuildCommand    string `json:"build_command"`
 	ArtifactPattern string `json:"artifact_pattern"`
+	AuthType        string `json:"auth_type"`
+	AuthUsername    string `json:"auth_username"`
+	// Token is write-only: it is encrypted at rest and never returned. Leaving
+	// it empty on update keeps the previously configured token.
+	Token string `json:"token"`
 }
 
 func (r repositoryRequest) toModel() model.Repository {
@@ -189,6 +231,16 @@ func (h *OpsHandler) CreateRepo(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	if strings.TrimSpace(req.AuthType) != "" || req.Token != "" {
+		updated, err := h.repoSvc.SetCredential(in.ID, req.AuthType, req.AuthUsername, req.Token)
+		if err != nil {
+			// Do not leave a half-configured repository behind.
+			_ = h.repoSvc.Delete(in.ID)
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		in = *updated
+	}
 	c.JSON(http.StatusCreated, gin.H{"data": in})
 }
 
@@ -211,6 +263,14 @@ func (h *OpsHandler) UpdateRepo(c *gin.Context) {
 		}
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
+	}
+	if strings.TrimSpace(req.AuthType) != "" || req.Token != "" {
+		updated, credErr := h.repoSvc.SetCredential(id, req.AuthType, req.AuthUsername, req.Token)
+		if credErr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": credErr.Error()})
+			return
+		}
+		item = updated
 	}
 	c.JSON(http.StatusOK, gin.H{"data": item})
 }
@@ -391,7 +451,9 @@ func (h *OpsHandler) RunPipeline(c *gin.Context) {
 		return
 	}
 	var body struct {
-		Branch string `json:"branch"`
+		Branch         string `json:"branch"`
+		IdempotencyKey string `json:"idempotency_key"`
+		WaitSeconds    int    `json:"wait_seconds"`
 	}
 	_ = c.ShouldBindJSON(&body)
 	pl, err := h.pipelineSvc.Get(id)
@@ -409,8 +471,10 @@ func (h *OpsHandler) RunPipeline(c *gin.Context) {
 	// Route through the same governance pipeline as the MCP pipeline_run tool:
 	// policy decision, approval suspension, output sanitization and audit.
 	res := h.executor.Execute(c.Request.Context(), actorFromContext(c), "pipeline_run", map[string]any{
-		"pipeline_id": int(id),
-		"branch":      body.Branch,
+		"pipeline_id":     int(id),
+		"branch":          body.Branch,
+		"idempotency_key": body.IdempotencyKey,
+		"wait_seconds":    body.WaitSeconds,
 	})
 	writeExecutionResult(c, res)
 }
@@ -436,7 +500,9 @@ func (h *OpsHandler) RollbackPipeline(c *gin.Context) {
 		return
 	}
 	var body struct {
-		ArtifactID uint `json:"artifact_id"`
+		ArtifactID     uint   `json:"artifact_id"`
+		IdempotencyKey string `json:"idempotency_key"`
+		WaitSeconds    int    `json:"wait_seconds"`
 	}
 	_ = c.ShouldBindJSON(&body)
 	pl, err := h.pipelineSvc.Get(id)
@@ -452,8 +518,10 @@ func (h *OpsHandler) RollbackPipeline(c *gin.Context) {
 		return
 	}
 	res := h.executor.Execute(c.Request.Context(), actorFromContext(c), "pipeline_rollback", map[string]any{
-		"pipeline_id": int(id),
-		"artifact_id": int(body.ArtifactID),
+		"pipeline_id":     int(id),
+		"artifact_id":     int(body.ArtifactID),
+		"idempotency_key": body.IdempotencyKey,
+		"wait_seconds":    body.WaitSeconds,
 	})
 	writeExecutionResult(c, res)
 }

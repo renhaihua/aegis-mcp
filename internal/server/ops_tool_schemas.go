@@ -12,7 +12,9 @@ var opsToolSchemas = map[string]string{
 	"pipeline_run": `{"type":"object","properties":{
       "pipeline_id": {"type":"integer","description":"Pipeline ID"},
       "pipeline_name": {"type":"string","description":"Pipeline name (alternative to pipeline_id)"},
-      "branch": {"type":"string","description":"Git branch to build"}
+      "branch": {"type":"string","description":"Git branch to build"},
+      "idempotency_key": {"type":"string","description":"Optional dedup token: retrying with the same key returns the existing run instead of deploying twice"},
+      "wait_seconds": {"type":"integer","minimum":0,"maximum":30,"description":"Block up to N seconds for completion; default 0 returns immediately with history_id (poll pipeline_status)"}
     },"additionalProperties":false}`,
 	"pipeline_status": `{"type":"object","properties":{
       "history_id": {"type":"integer","description":"Deploy history ID"}
@@ -23,7 +25,9 @@ var opsToolSchemas = map[string]string{
     },"additionalProperties":false}`,
 	"pipeline_rollback": `{"type":"object","properties":{
       "pipeline_id": {"type":"integer","description":"Pipeline ID"},
-      "artifact_id": {"type":"integer","description":"Archived artifact ID to roll back to"}
+      "artifact_id": {"type":"integer","description":"Archived artifact ID to roll back to (latest verified artifact when omitted)"},
+      "idempotency_key": {"type":"string","description":"Optional dedup token for retries"},
+      "wait_seconds": {"type":"integer","minimum":0,"maximum":30,"description":"Block up to N seconds for completion; default 0 returns immediately with history_id"}
     },"required":["pipeline_id"],"additionalProperties":false}`,
 	"node_list": `{"type":"object","properties":{},"additionalProperties":false}`,
 	"node_status": `{"type":"object","properties":{` + nodeSelectorSchema + `

@@ -192,6 +192,10 @@ type GitPullRequest struct {
 	Branch   string `json:"branch"`
 	Remote   string `json:"remote"`
 	Timeout  int    `json:"timeout"`
+	// AuthUsername/AuthPassword carry HTTPS credentials for private repos. The
+	// agent injects them through GIT_ASKPASS, never through argv or the URL.
+	AuthUsername string `json:"auth_username,omitempty"`
+	AuthPassword string `json:"auth_password,omitempty"`
 }
 
 // MvnBuildRequest is the request body for POST /api/mvn/build.

@@ -1196,7 +1196,13 @@ func TestPhase1GoldenLoopAndRollbackE2E(t *testing.T) {
 		Provider:    "builtin_ops",
 		Environment: "test",
 		ToolName:    "pipeline_run",
-		Arguments:   map[string]any{"pipeline_name": "orders-test-pl", "environment": "test"},
+		Arguments: map[string]any{
+			"pipeline_name": "orders-test-pl",
+			"environment":   "test",
+			// wait_seconds lets a simple client block for the result; without it
+			// the call returns code=accepted and the client polls pipeline_status.
+			"wait_seconds": 10,
+		},
 	})
 	if res.Code != "deploy_failed" || !strings.Contains(res.FailureLogs, "orders.go:42") {
 		t.Fatalf("expected deploy_failed with orders.go:42 stack trace, got %+v", res)
@@ -1213,7 +1219,11 @@ func TestPhase1GoldenLoopAndRollbackE2E(t *testing.T) {
 		Provider:    "builtin_ops",
 		Environment: "test",
 		ToolName:    "pipeline_run",
-		Arguments:   map[string]any{"pipeline_id": int(pl.ID), "environment": "test"},
+		Arguments: map[string]any{
+			"pipeline_id":  int(pl.ID),
+			"environment":  "test",
+			"wait_seconds": 10,
+		},
 	})
 	if res.Code != "ok" {
 		t.Fatalf("expected ok on 2nd pipeline_run, got %+v", res)

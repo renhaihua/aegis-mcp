@@ -5,12 +5,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"regexp"
 	"strings"
 	"time"
 
 	"aegis-mcp/internal/model"
+	"aegis-mcp/internal/security"
 
 	"gorm.io/gorm"
 )
@@ -34,17 +36,34 @@ func validateBranch(branch string) error {
 
 // RepositoryService manages Git repositories used by Built-in Ops pipelines.
 type RepositoryService struct {
-	db *gorm.DB
+	db      *gorm.DB
+	keyRing *security.KeyRing
 }
 
 func NewRepositoryService(db *gorm.DB) *RepositoryService {
 	return &RepositoryService{db: db}
 }
 
+// NewRepositoryServiceWithKeyRing creates a RepositoryService bound to an
+// explicit KeyRing (used by tests).
+func NewRepositoryServiceWithKeyRing(db *gorm.DB, kr *security.KeyRing) *RepositoryService {
+	return &RepositoryService{db: db, keyRing: kr}
+}
+
+func (s *RepositoryService) resolveKeyRing() (*security.KeyRing, error) {
+	if s.keyRing != nil {
+		return s.keyRing, nil
+	}
+	return security.DefaultKeyRing()
+}
+
 func (s *RepositoryService) List() ([]model.Repository, error) {
 	var items []model.Repository
 	if err := s.db.Order("id DESC").Find(&items).Error; err != nil {
 		return nil, err
+	}
+	for i := range items {
+		items[i].HasSecret = items[i].SecretCipher != ""
 	}
 	return items, nil
 }
@@ -57,6 +76,7 @@ func (s *RepositoryService) Get(id uint) (*model.Repository, error) {
 		}
 		return nil, err
 	}
+	item.HasSecret = item.SecretCipher != ""
 	return &item, nil
 }
 
@@ -77,6 +97,9 @@ func (s *RepositoryService) Create(repo *model.Repository) error {
 	}
 	if strings.TrimSpace(repo.BuildType) == "" {
 		repo.BuildType = "shell"
+	}
+	if strings.TrimSpace(repo.AuthType) == "" {
+		repo.AuthType = "none"
 	}
 	return s.db.Create(repo).Error
 }
@@ -121,6 +144,73 @@ func (s *RepositoryService) Delete(id uint) error {
 	return nil
 }
 
+// SetCredential stores (or clears) the HTTPS credential used to pull a private
+// repository. The token is encrypted with the KeyRing before it touches the
+// database and is never returned by the API. An empty token keeps the existing
+// secret so ordinary edits do not require re-entering it.
+func (s *RepositoryService) SetCredential(id uint, authType, username, token string) (*model.Repository, error) {
+	repo, err := s.Get(id)
+	if err != nil {
+		return nil, err
+	}
+	switch strings.ToLower(strings.TrimSpace(authType)) {
+	case "", "none":
+		repo.AuthType = "none"
+		repo.AuthUsername = ""
+		repo.SecretCipher = ""
+	case "https_token":
+		repo.AuthType = "https_token"
+		username = strings.TrimSpace(username)
+		if username == "" {
+			username = "git"
+		}
+		repo.AuthUsername = username
+		if token = strings.TrimSpace(token); token == "" {
+			if repo.SecretCipher == "" {
+				return nil, errors.New("auth_type=https_token requires a token")
+			}
+		} else {
+			kr, krErr := s.resolveKeyRing()
+			if krErr != nil {
+				return nil, krErr
+			}
+			enc, encErr := kr.EncryptSecret(token)
+			if encErr != nil {
+				return nil, fmt.Errorf("encrypt repository credential: %w", encErr)
+			}
+			repo.SecretCipher = enc
+		}
+	default:
+		return nil, fmt.Errorf("unsupported auth_type %q (supported: none, https_token)", authType)
+	}
+	if err := s.db.Save(repo).Error; err != nil {
+		return nil, err
+	}
+	repo.HasSecret = repo.SecretCipher != ""
+	return repo, nil
+}
+
+// Credentials returns the decrypted HTTPS username/token for a repository, or
+// empty strings when no credential is configured.
+func (s *RepositoryService) Credentials(id uint) (string, string, error) {
+	repo, err := s.Get(id)
+	if err != nil {
+		return "", "", err
+	}
+	if repo.AuthType != "https_token" || repo.SecretCipher == "" {
+		return "", "", nil
+	}
+	kr, err := s.resolveKeyRing()
+	if err != nil {
+		return "", "", err
+	}
+	token, err := kr.DecryptSecret(repo.SecretCipher)
+	if err != nil {
+		return "", "", fmt.Errorf("decrypt repository credential: %w", err)
+	}
+	return repo.AuthUsername, token, nil
+}
+
 // Pull runs git pull (or checkout + pull) on the repository's LocalPath and returns commit SHA + output.
 func (s *RepositoryService) Pull(ctx context.Context, id uint, branch string) (map[string]any, error) {
 	repo, err := s.Get(id)
@@ -135,11 +225,28 @@ func (s *RepositoryService) Pull(ctx context.Context, id uint, branch string) (m
 		return nil, err
 	}
 
+	username, token, err := s.Credentials(id)
+	if err != nil {
+		return nil, err
+	}
+	gitEnv := os.Environ()
+	cleanupAuth := func() {}
+	if token != "" {
+		extra, cleanup, authErr := security.GitAuthEnv(username, token)
+		if authErr != nil {
+			return nil, authErr
+		}
+		cleanupAuth = cleanup
+		gitEnv = append(gitEnv, extra...)
+	}
+	defer cleanupAuth()
+
 	runCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 
 	var outBuf bytes.Buffer
 	pullCmd := exec.CommandContext(runCtx, "git", "-C", repo.LocalPath, "pull", "--ff-only", "origin", "--", branch)
+	pullCmd.Env = gitEnv
 	pullCmd.Stdout = &outBuf
 	pullCmd.Stderr = &outBuf
 	pullErr := pullCmd.Run()
@@ -155,14 +262,14 @@ func (s *RepositoryService) Pull(ctx context.Context, id uint, branch string) (m
 			"repository": repo.Name,
 			"branch":     branch,
 			"commit_sha": sha,
-			"output":     outBuf.String(),
-		}, fmt.Errorf("git pull failed: %w: %s", pullErr, strings.TrimSpace(outBuf.String()))
+			"output":     security.RedactGitOutput(outBuf.String(), token),
+		}, fmt.Errorf("git pull failed: %w: %s", pullErr, strings.TrimSpace(security.RedactGitOutput(outBuf.String(), token)))
 	}
 	return map[string]any{
 		"repository": repo.Name,
 		"branch":     branch,
 		"commit_sha": sha,
-		"output":     strings.TrimSpace(outBuf.String()),
+		"output":     strings.TrimSpace(security.RedactGitOutput(outBuf.String(), token)),
 	}, nil
 }
 

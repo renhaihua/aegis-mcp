@@ -4,8 +4,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -101,9 +103,9 @@ func (h *ArtifactHandler) HandleArchive(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	id := fmt.Sprintf("%s-%s", time.Now().Format("20060102-150405.000"), sum[:12])
-	dir := filepath.Join(h.archiveDir, id)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	base := fmt.Sprintf("%s-%s", time.Now().Format("20060102-150405.000"), sum[:12])
+	dir, id, err := h.createArchiveDir(base)
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, "create archive dir: %v", err)
 		return
 	}
@@ -145,6 +147,35 @@ func (h *ArtifactHandler) HandleArchive(w http.ResponseWriter, r *http.Request) 
 	}
 	h.cleanup(keep)
 	writeJSON(w, http.StatusOK, meta)
+}
+
+// createArchiveDir atomically allocates a version directory.
+//
+// The id combines a millisecond timestamp with a hash prefix, so archiving the
+// same artifact twice within the same millisecond (fast successive deploys, or
+// concurrent deploys of identical content) would otherwise resolve to the same
+// directory, overwrite the earlier artifact and silently collapse two versions
+// into one — which breaks rollback history. os.Mkdir is used instead of
+// MkdirAll so the existence check and the creation are a single atomic step.
+func (h *ArtifactHandler) createArchiveDir(base string) (dir string, id string, err error) {
+	if err := os.MkdirAll(h.archiveDir, 0o755); err != nil {
+		return "", "", err
+	}
+	for attempt := 1; attempt <= 100; attempt++ {
+		id = base
+		if attempt > 1 {
+			id = fmt.Sprintf("%s-%d", base, attempt)
+		}
+		dir = filepath.Join(h.archiveDir, id)
+		mkErr := os.Mkdir(dir, 0o755)
+		if mkErr == nil {
+			return dir, id, nil
+		}
+		if !errors.Is(mkErr, fs.ErrExist) {
+			return "", "", mkErr
+		}
+	}
+	return "", "", fmt.Errorf("could not allocate a unique artifact id for %s", base)
 }
 
 // HandleVersions handles GET /api/artifact/versions.

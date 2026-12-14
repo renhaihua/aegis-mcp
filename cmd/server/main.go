@@ -173,6 +173,18 @@ func main() {
 
 	asyncRunner := service.NewAsyncRunner(ctx, 16, 10*time.Minute)
 	approvalSvc.SetAsyncRunner(asyncRunner)
+	// Pipeline runs get their own executor: a long build plus the health gate must
+	// not be killed by the 10-minute approval-execution timeout.
+	pipelineRunner := service.NewAsyncRunner(ctx, 4, 60*time.Minute)
+	pipelineSvc.SetAsyncRunner(pipelineRunner)
+	// Runs that were queued/running when the process stopped cannot be resumed
+	// safely (a build or deploy may have half-executed); mark them failed so no
+	// phantom "running" row survives a restart.
+	if n, err := pipelineSvc.RecoverInterruptedRuns(); err != nil {
+		log.Printf("[aegis-server] recover interrupted pipeline runs warning: %v", err)
+	} else if n > 0 {
+		log.Printf("[aegis-server] marked %d interrupted pipeline run(s) as failed", n)
+	}
 
 	approvalSvc.StartExpiryWorker(ctx)
 	auditSvc.StartRetentionWorker(ctx)
@@ -200,4 +212,5 @@ func main() {
 	_ = webSrv.Shutdown(shutdownCtx)
 	_ = mcpHTTP.Shutdown(shutdownCtx)
 	_ = asyncRunner.Wait(shutdownCtx)
+	_ = pipelineRunner.Wait(shutdownCtx)
 }

@@ -189,16 +189,26 @@ type Node struct {
 
 // Repository represents a Git repository used by Built-in Ops build pipelines.
 type Repository struct {
-	ID              uint      `gorm:"primaryKey" json:"id"`
-	Name            string    `gorm:"size:128;uniqueIndex;not null" json:"name"`
-	URL             string    `gorm:"size:512" json:"url"`
-	LocalPath       string    `gorm:"size:512;not null" json:"local_path"`
-	DefaultBranch   string    `gorm:"size:64;default:'main'" json:"default_branch"`
-	BuildType       string    `gorm:"size:32;default:'maven'" json:"build_type"` // maven | gradle | go | node | shell | none
-	BuildCommand    string    `gorm:"type:text" json:"build_command"`
-	ArtifactPattern string    `gorm:"size:255" json:"artifact_pattern"`
-	CreatedAt       time.Time `json:"created_at"`
-	UpdatedAt       time.Time `json:"updated_at"`
+	ID              uint   `gorm:"primaryKey" json:"id"`
+	Name            string `gorm:"size:128;uniqueIndex;not null" json:"name"`
+	URL             string `gorm:"size:512" json:"url"`
+	LocalPath       string `gorm:"size:512;not null" json:"local_path"`
+	DefaultBranch   string `gorm:"size:64;default:'main'" json:"default_branch"`
+	BuildType       string `gorm:"size:32;default:'maven'" json:"build_type"` // maven | gradle | go | node | shell | none
+	BuildCommand    string `gorm:"type:text" json:"build_command"`
+	ArtifactPattern string `gorm:"size:255" json:"artifact_pattern"`
+	// AuthType selects how private repositories authenticate: "none" (default)
+	// or "https_token" (HTTPS username + token injected through GIT_ASKPASS).
+	AuthType     string `gorm:"size:32;default:'none'" json:"auth_type"`
+	AuthUsername string `gorm:"size:128" json:"auth_username,omitempty"`
+	// SecretCipher stores the HTTPS token encrypted at rest ("enc:v1:"); it is
+	// never serialised back to the API or logged.
+	SecretCipher string `gorm:"type:text" json:"-"`
+	// HasSecret is a display-only flag so the UI can show "configured" without
+	// ever receiving the token.
+	HasSecret bool      `gorm:"-" json:"has_secret"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 // DeployPipeline defines a build-upload-restart-healthcheck delivery workflow.
@@ -221,18 +231,24 @@ type DeployPipeline struct {
 
 // DeployHistory records each pipeline execution or rollback run.
 type DeployHistory struct {
-	ID          uint       `gorm:"primaryKey" json:"id"`
-	PipelineID  uint       `gorm:"index;not null" json:"pipeline_id"`
-	TriggerType string     `gorm:"size:32;not null" json:"trigger_type"` // manual | agent | rollback
-	RollbackOf  uint       `json:"rollback_of"`
-	Branch      string     `gorm:"size:64" json:"branch"`
-	CommitSHA   string     `gorm:"size:64" json:"commit_sha"`
-	Status      string     `gorm:"size:32;index;not null" json:"status"` // running | paused | success | failed
-	ActorName   string     `gorm:"size:128" json:"actor_name"`
-	FailureLogs string     `gorm:"type:text" json:"failure_logs"` // Extracted error snippet returned to AI
-	Logs        string     `gorm:"type:text" json:"logs"`
-	StartedAt   time.Time  `json:"started_at"`
-	FinishedAt  *time.Time `json:"finished_at"`
+	ID          uint   `gorm:"primaryKey" json:"id"`
+	PipelineID  uint   `gorm:"index;uniqueIndex:idx_history_idem,priority:1;not null" json:"pipeline_id"`
+	TriggerType string `gorm:"size:32;not null" json:"trigger_type"` // manual | agent | rollback
+	RollbackOf  uint   `json:"rollback_of"`
+	ArtifactID  uint   `json:"artifact_id"` // artifact used by a rollback run
+	Branch      string `gorm:"size:64" json:"branch"`
+	CommitSHA   string `gorm:"size:64" json:"commit_sha"`
+	Status      string `gorm:"size:32;index;not null" json:"status"` // queued | running | paused | success | failed
+	ActorName   string `gorm:"size:128" json:"actor_name"`
+	// IdempotencyKey deduplicates client retries: a repeated call with the same
+	// key returns the existing history instead of starting a second deployment.
+	// The unique index is (pipeline_id, idempotency_key); NULL keys stay
+	// repeatable on both SQLite and PostgreSQL.
+	IdempotencyKey *string    `gorm:"size:128;uniqueIndex:idx_history_idem,priority:2" json:"idempotency_key,omitempty"`
+	FailureLogs    string     `gorm:"type:text" json:"failure_logs"` // Extracted error snippet returned to AI
+	Logs           string     `gorm:"type:text" json:"logs"`
+	StartedAt      time.Time  `json:"started_at"`
+	FinishedAt     *time.Time `json:"finished_at"`
 }
 
 // DeployHistoryNode records per-node execution and health probe status in a batched pipeline run.

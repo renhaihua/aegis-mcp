@@ -9,9 +9,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -74,7 +76,13 @@ type PipelineService struct {
 	agentClient     *agent_client.Client
 	allowLocalBuild bool     // opt-in, false by default (see server.allow_local_build)
 	runLocks        sync.Map // pipeline ID -> *sync.Mutex, serialises runs per pipeline
+	enqueueLocks    sync.Map // pipeline ID -> *sync.Mutex, serialises busy/idempotency checks
+	runner          *AsyncRunner
 }
+
+// SetAsyncRunner attaches the bounded background executor used to run queued
+// pipelines. Without it, queued runs fall back to a detached goroutine.
+func (s *PipelineService) SetAsyncRunner(r *AsyncRunner) { s.runner = r }
 
 // SetAllowLocalBuild enables/disables server-local builds. Disabled by default:
 // local builds bypass the Agent's host-level guards, so production deployments
@@ -316,29 +324,35 @@ func (s *PipelineService) GetHistoryDetail(historyID uint) (*DeployRunResult, er
 	}, nil
 }
 
-// Run executes the full build -> upload -> deploy -> healthcheck -> failure self-diagnosis -> archive loop.
-func (s *PipelineService) Run(ctx context.Context, pipelineID uint, branch, triggerType, actorName string) (*DeployRunResult, error) {
+// PrepareRun loads a pipeline together with its repository and resolves the
+// effective branch.
+func (s *PipelineService) PrepareRun(pipelineID uint, branch string) (*model.DeployPipeline, *model.Repository, string, error) {
 	p, err := s.Get(pipelineID)
 	if err != nil {
-		return nil, err
+		return nil, nil, "", err
 	}
-	// Serialise runs of the same pipeline: two concurrent deploys would
-	// interleave artifact versions and health checks.
-	lockAny, _ := s.runLocks.LoadOrStore(p.ID, &sync.Mutex{})
-	runLock := lockAny.(*sync.Mutex)
-	runLock.Lock()
-	defer runLock.Unlock()
 	repo, err := s.repoSvc.Get(p.RepositoryID)
 	if err != nil {
-		return nil, fmt.Errorf("load repository: %w", err)
+		return nil, nil, "", fmt.Errorf("load repository: %w", err)
 	}
 	if strings.TrimSpace(branch) == "" {
 		branch = repo.DefaultBranch
 	}
+	return p, repo, branch, nil
+}
+
+// Run executes the full build -> upload -> deploy -> healthcheck -> failure
+// self-diagnosis -> archive loop synchronously. Long builds should go through
+// Enqueue instead: a synchronous call risks an MCP/HTTP client timeout and a
+// retry that deploys twice.
+func (s *PipelineService) Run(ctx context.Context, pipelineID uint, branch, triggerType, actorName string) (*DeployRunResult, error) {
+	p, repo, branch, err := s.PrepareRun(pipelineID, branch)
+	if err != nil {
+		return nil, err
+	}
 	if strings.TrimSpace(triggerType) == "" {
 		triggerType = "manual"
 	}
-
 	hist := model.DeployHistory{
 		PipelineID:  p.ID,
 		TriggerType: triggerType,
@@ -350,6 +364,319 @@ func (s *PipelineService) Run(ctx context.Context, pipelineID uint, branch, trig
 	if err := s.db.Create(&hist).Error; err != nil {
 		return nil, err
 	}
+	// Execution is serialised per pipeline inside executeRun.
+	return s.executeRun(ctx, p, repo, hist)
+}
+
+// PipelineAccepted is returned immediately when a run/rollback has been queued.
+// The caller (AI agent or console) polls pipeline_status with history_id.
+type PipelineAccepted struct {
+	PipelineID     uint   `json:"pipeline_id"`
+	HistoryID      uint   `json:"history_id"`
+	Status         string `json:"status"`
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
+	Deduplicated   bool   `json:"deduplicated,omitempty"`
+}
+
+// PipelineBusyError reports that a pipeline already has an active run. Callers
+// must surface the existing history_id instead of starting a parallel deploy.
+type PipelineBusyError struct {
+	PipelineID uint
+	HistoryID  uint
+	Status     string
+}
+
+func (e *PipelineBusyError) Error() string {
+	return fmt.Sprintf("pipeline %d already has an active run (history_id=%d, status=%s); poll pipeline_status for its result", e.PipelineID, e.HistoryID, e.Status)
+}
+
+// ErrInvalidIdempotencyKey is returned for keys that could not be used as a
+// stable dedup token.
+var ErrInvalidIdempotencyKey = errors.New("idempotency_key must be 1-128 chars of [A-Za-z0-9._:-]")
+
+var idempotencyKeyPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
+
+// MaxPipelineWaitSeconds bounds the optional wait_seconds compatibility window.
+// AI clients are expected to poll instead of blocking on a long build.
+const MaxPipelineWaitSeconds = 30
+
+// Enqueue records a queued deploy history and returns immediately; the build
+// itself runs on the background runner. A repeated call with the same
+// idempotency_key returns the original history instead of deploying twice, and
+// a pipeline that already has an active run returns PipelineBusyError.
+func (s *PipelineService) Enqueue(ctx context.Context, pipelineID uint, branch, triggerType, actorName, idempotencyKey string) (*PipelineAccepted, error) {
+	p, _, branch, err := s.PrepareRun(pipelineID, branch)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(triggerType) == "" {
+		triggerType = "manual"
+	}
+	idem := strings.TrimSpace(idempotencyKey)
+	var keyPtr *string
+	if idem != "" {
+		if !idempotencyKeyPattern.MatchString(idem) {
+			return nil, ErrInvalidIdempotencyKey
+		}
+		keyPtr = &idem
+	}
+
+	lockAny, _ := s.enqueueLocks.LoadOrStore(p.ID, &sync.Mutex{})
+	enqueueLock := lockAny.(*sync.Mutex)
+	enqueueLock.Lock()
+	defer enqueueLock.Unlock()
+
+	if accepted, ok := s.dedupAccepted(p.ID, idem); ok {
+		return accepted, nil
+	}
+	if active, ok := s.activeHistory(p.ID); ok {
+		return nil, &PipelineBusyError{PipelineID: p.ID, HistoryID: active.ID, Status: active.Status}
+	}
+
+	hist := model.DeployHistory{
+		PipelineID:     p.ID,
+		TriggerType:    triggerType,
+		Branch:         branch,
+		Status:         "queued",
+		ActorName:      actorName,
+		IdempotencyKey: keyPtr,
+		StartedAt:      time.Now(),
+	}
+	if err := s.db.Create(&hist).Error; err != nil {
+		// A concurrent request may have won the unique (pipeline_id, key) race.
+		if keyPtr != nil {
+			if accepted, ok := s.dedupAccepted(p.ID, idem); ok {
+				return accepted, nil
+			}
+		}
+		return nil, err
+	}
+	s.submitHistory(hist.ID)
+	return &PipelineAccepted{PipelineID: p.ID, HistoryID: hist.ID, Status: "queued", IdempotencyKey: idem}, nil
+}
+
+// EnqueueRollback queues a SHA256-verified rollback. The artifact is verified
+// before accepting so a corrupt archive fails fast instead of surfacing later
+// as an opaque background failure.
+func (s *PipelineService) EnqueueRollback(_ context.Context, pipelineID, artifactID uint, actorName, idempotencyKey string) (*PipelineAccepted, error) {
+	p, err := s.Get(pipelineID)
+	if err != nil {
+		return nil, err
+	}
+	idem := strings.TrimSpace(idempotencyKey)
+	var keyPtr *string
+	if idem != "" {
+		if !idempotencyKeyPattern.MatchString(idem) {
+			return nil, ErrInvalidIdempotencyKey
+		}
+		keyPtr = &idem
+	}
+
+	lockAny, _ := s.enqueueLocks.LoadOrStore(p.ID, &sync.Mutex{})
+	enqueueLock := lockAny.(*sync.Mutex)
+	enqueueLock.Lock()
+	defer enqueueLock.Unlock()
+
+	if accepted, ok := s.dedupAccepted(p.ID, idem); ok {
+		return accepted, nil
+	}
+	if active, ok := s.activeHistory(p.ID); ok {
+		return nil, &PipelineBusyError{PipelineID: p.ID, HistoryID: active.ID, Status: active.Status}
+	}
+	ver, _, err := s.resolveRollbackArtifact(pipelineID, artifactID)
+	if err != nil {
+		return nil, err
+	}
+	hist := model.DeployHistory{
+		PipelineID:     p.ID,
+		TriggerType:    "rollback",
+		RollbackOf:     ver.HistoryID,
+		ArtifactID:     ver.ID,
+		CommitSHA:      ver.CommitSHA,
+		Status:         "queued",
+		ActorName:      actorName,
+		IdempotencyKey: keyPtr,
+		StartedAt:      time.Now(),
+	}
+	if err := s.db.Create(&hist).Error; err != nil {
+		if keyPtr != nil {
+			if accepted, ok := s.dedupAccepted(p.ID, idem); ok {
+				return accepted, nil
+			}
+		}
+		return nil, err
+	}
+	s.submitHistory(hist.ID)
+	return &PipelineAccepted{PipelineID: p.ID, HistoryID: hist.ID, Status: "queued", IdempotencyKey: idem}, nil
+}
+
+// RunHistory executes a queued history row. It is the worker entry point used
+// by the background runner and by tests.
+func (s *PipelineService) RunHistory(ctx context.Context, historyID uint) (*DeployRunResult, error) {
+	var hist model.DeployHistory
+	if err := s.db.First(&hist, historyID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrHistoryNotFound
+		}
+		return nil, err
+	}
+	if hist.Status != "queued" {
+		return nil, fmt.Errorf("deploy history %d is not queued (status=%s)", historyID, hist.Status)
+	}
+	claim := s.db.Model(&model.DeployHistory{}).
+		Where("id = ? AND status = ?", historyID, "queued").
+		Update("status", "running")
+	if claim.Error != nil {
+		return nil, claim.Error
+	}
+	if claim.RowsAffected == 0 {
+		return nil, fmt.Errorf("deploy history %d was claimed by another runner", historyID)
+	}
+	hist.Status = "running"
+
+	// A panic must never leave a phantom "running" row behind.
+	defer func() {
+		if rec := recover(); rec != nil {
+			s.markHistoryFailed(historyID, fmt.Sprintf("internal error during pipeline execution: %v", rec))
+			panic(rec)
+		}
+	}()
+
+	if hist.TriggerType == "rollback" {
+		return s.runQueuedRollback(ctx, hist)
+	}
+	p, repo, _, err := s.PrepareRun(hist.PipelineID, hist.Branch)
+	if err != nil {
+		s.markHistoryFailed(historyID, err.Error())
+		return nil, err
+	}
+	return s.executeRun(ctx, p, repo, hist)
+}
+
+func (s *PipelineService) runQueuedRollback(ctx context.Context, hist model.DeployHistory) (*DeployRunResult, error) {
+	p, err := s.Get(hist.PipelineID)
+	if err != nil {
+		s.markHistoryFailed(hist.ID, err.Error())
+		return nil, err
+	}
+	ver, data, err := s.artifactSvc.VerifyAndRead(hist.ArtifactID)
+	if err != nil {
+		reason := fmt.Sprintf("rollback artifact verification failed: %v", err)
+		s.markHistoryFailed(hist.ID, reason)
+		return nil, errors.New(reason)
+	}
+	return s.executeRollback(ctx, p, hist, ver, data), nil
+}
+
+// WaitForRun polls a history row until it reaches a terminal status or the wait
+// window elapses. returned bool reports whether the run finished.
+func (s *PipelineService) WaitForRun(ctx context.Context, historyID uint, wait time.Duration) (*DeployRunResult, bool, error) {
+	if wait <= 0 {
+		detail, err := s.GetHistoryDetail(historyID)
+		return detail, false, err
+	}
+	deadline := time.Now().Add(wait)
+	for {
+		detail, err := s.GetHistoryDetail(historyID)
+		if err != nil {
+			return nil, false, err
+		}
+		switch detail.History.Status {
+		case "success", "failed", "paused":
+			return detail, true, nil
+		}
+		pause := time.Until(deadline)
+		if pause <= 0 {
+			return detail, false, nil
+		}
+		if pause > 250*time.Millisecond {
+			pause = 250 * time.Millisecond
+		}
+		select {
+		case <-ctx.Done():
+			return detail, false, ctx.Err()
+		case <-time.After(pause):
+		}
+	}
+}
+
+// RecoverInterruptedRuns marks runs that were queued/running when the process
+// stopped as failed. Interrupted runs are never replayed automatically: a build
+// or deploy may have half-executed, so the caller must re-trigger (ideally with
+// the same idempotency_key, which now fails fast instead of duplicating work).
+func (s *PipelineService) RecoverInterruptedRuns() (int64, error) {
+	res := s.db.Model(&model.DeployHistory{}).
+		Where("status IN ?", []string{"queued", "running"}).
+		Updates(map[string]any{
+			"status":       "failed",
+			"finished_at":  time.Now(),
+			"failure_logs": "server restarted while this run was queued/running; the run was interrupted and was not replayed. Re-trigger the pipeline to deploy again.",
+		})
+	return res.RowsAffected, res.Error
+}
+
+func (s *PipelineService) submitHistory(historyID uint) {
+	runner := s.runner
+	if runner == nil {
+		// No runner attached (unit tests / minimal wiring): drain the queue on a
+		// detached goroutine so an accepted run is never silently dropped.
+		go func() { _, _ = s.RunHistory(context.Background(), historyID) }()
+		return
+	}
+	runner.Submit(fmt.Sprintf("pipeline-history-%d", historyID), func(ctx context.Context) {
+		if _, err := s.RunHistory(ctx, historyID); err != nil {
+			log.Printf("[pipeline] history #%d execution error: %v", historyID, err)
+		}
+	})
+}
+
+func (s *PipelineService) dedupAccepted(pipelineID uint, key string) (*PipelineAccepted, bool) {
+	if key == "" {
+		return nil, false
+	}
+	var existing model.DeployHistory
+	if err := s.db.Where("pipeline_id = ? AND idempotency_key = ?", pipelineID, key).First(&existing).Error; err != nil {
+		return nil, false
+	}
+	return &PipelineAccepted{
+		PipelineID:     pipelineID,
+		HistoryID:      existing.ID,
+		Status:         existing.Status,
+		IdempotencyKey: key,
+		Deduplicated:   true,
+	}, true
+}
+
+func (s *PipelineService) activeHistory(pipelineID uint) (model.DeployHistory, bool) {
+	var active model.DeployHistory
+	err := s.db.Where("pipeline_id = ? AND status IN ?", pipelineID, []string{"queued", "running"}).
+		Order("id DESC").First(&active).Error
+	if err != nil {
+		return model.DeployHistory{}, false
+	}
+	return active, true
+}
+
+func (s *PipelineService) markHistoryFailed(historyID uint, reason string) {
+	_ = s.db.Model(&model.DeployHistory{}).
+		Where("id = ? AND status IN ?", historyID, []string{"queued", "running"}).
+		Updates(map[string]any{
+			"status":       "failed",
+			"finished_at":  time.Now(),
+			"failure_logs": reason,
+		}).Error
+}
+
+// executeRun performs the build/deploy pipeline for an already persisted
+// history row. Callers own the history row; this function only updates it.
+func (s *PipelineService) executeRun(ctx context.Context, p *model.DeployPipeline, repo *model.Repository, hist model.DeployHistory) (*DeployRunResult, error) {
+	// Serialise runs of the same pipeline: two concurrent deploys would
+	// interleave artifact versions and health checks.
+	lockAny, _ := s.runLocks.LoadOrStore(p.ID, &sync.Mutex{})
+	runLock := lockAny.(*sync.Mutex)
+	runLock.Lock()
+	defer runLock.Unlock()
+	branch := hist.Branch
 
 	var logBuf strings.Builder
 	appendLog := func(line string) {
@@ -368,12 +695,19 @@ func (s *PipelineService) Run(ctx context.Context, pipelineID uint, branch, trig
 			buildNode, err := s.nodeSvc.Get(p.BuildNodeID)
 			if err != nil {
 				checkoutErr = fmt.Errorf("load build node %d: %w", p.BuildNodeID, err)
+			} else if credUser, credToken, credErr := s.repoSvc.Credentials(repo.ID); credErr != nil {
+				checkoutErr = fmt.Errorf("load repository credentials: %w", credErr)
+			} else if credToken != "" && !buildNode.TLS {
+				// Credentials must never cross the wire in plaintext.
+				checkoutErr = errors.New("repository credentials require TLS to the build node (set node.TLS=true); plaintext credential transport is refused")
 			} else {
 				checkoutOut, checkoutErr = s.agentClient.GitPull(ctx, buildNode, &agent_client.GitPullRequest{
-					RepoPath: repo.LocalPath,
-					Branch:   branch,
-					Remote:   "origin",
-					Timeout:  120,
+					RepoPath:     repo.LocalPath,
+					Branch:       branch,
+					Remote:       "origin",
+					Timeout:      120,
+					AuthUsername: credUser,
+					AuthPassword: credToken,
 				})
 			}
 		} else {
@@ -617,24 +951,15 @@ func (s *PipelineService) Rollback(ctx context.Context, pipelineID, artifactID u
 	if err != nil {
 		return nil, err
 	}
-	var ver *model.ArtifactVersion
-	var artifactBytes []byte
-	if artifactID == 0 {
-		latest, err := s.artifactSvc.LatestByPipeline(pipelineID)
-		if err != nil {
-			return nil, err
-		}
-		artifactID = latest.ID
-	}
-	ver, artifactBytes, err = s.artifactSvc.VerifyAndRead(artifactID)
+	ver, artifactBytes, err := s.resolveRollbackArtifact(pipelineID, artifactID)
 	if err != nil {
 		return nil, err
 	}
-
 	hist := model.DeployHistory{
 		PipelineID:  p.ID,
 		TriggerType: "rollback",
 		RollbackOf:  ver.HistoryID,
+		ArtifactID:  ver.ID,
 		CommitSHA:   ver.CommitSHA,
 		Status:      "running",
 		ActorName:   actorName,
@@ -643,7 +968,24 @@ func (s *PipelineService) Rollback(ctx context.Context, pipelineID, artifactID u
 	if err := s.db.Create(&hist).Error; err != nil {
 		return nil, err
 	}
+	return s.executeRollback(ctx, p, hist, ver, artifactBytes), nil
+}
 
+// resolveRollbackArtifact selects and SHA256-verifies the artifact a rollback
+// will deploy. An empty artifactID means "latest archived version".
+func (s *PipelineService) resolveRollbackArtifact(pipelineID, artifactID uint) (*model.ArtifactVersion, []byte, error) {
+	if artifactID == 0 {
+		latest, err := s.artifactSvc.LatestByPipeline(pipelineID)
+		if err != nil {
+			return nil, nil, err
+		}
+		artifactID = latest.ID
+	}
+	return s.artifactSvc.VerifyAndRead(artifactID)
+}
+
+// executeRollback deploys an already verified artifact for a persisted history row.
+func (s *PipelineService) executeRollback(ctx context.Context, p *model.DeployPipeline, hist model.DeployHistory, ver *model.ArtifactVersion, artifactBytes []byte) *DeployRunResult {
 	var logBuf strings.Builder
 	logBuf.WriteString(fmt.Sprintf("[rollback] verified artifact #%d sha256=%s size=%dB\n", ver.ID, ver.SHA256, ver.SizeBytes))
 
@@ -658,7 +1000,7 @@ func (s *PipelineService) Rollback(ctx context.Context, pipelineID, artifactID u
 			hist.FailureLogs = err.Error()
 			hist.FinishedAt = &now
 			_ = s.db.Save(&hist).Error
-			return &DeployRunResult{History: hist, FailureLogs: hist.FailureLogs}, nil
+			return &DeployRunResult{History: hist, FailureLogs: hist.FailureLogs}
 		}
 		nodes = append(nodes, n)
 		row := model.DeployHistoryNode{
@@ -690,7 +1032,7 @@ func (s *PipelineService) Rollback(ctx context.Context, pipelineID, artifactID u
 		Nodes:       nodeRows,
 		Artifact:    ver,
 		FailureLogs: failLogs,
-	}, nil
+	}
 }
 
 // resolveDeployTarget turns the pipeline's deploy_path into the exact file the

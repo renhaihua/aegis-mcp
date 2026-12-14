@@ -190,8 +190,8 @@
                     <td class="px-4 py-2.5 font-mono text-slate-300">Pipeline #{{ h.pipeline_id }}</td>
                     <td class="px-4 py-2.5 text-slate-300">{{ h.trigger_type }} · {{ h.actor_name || '-' }}</td>
                     <td class="px-4 py-2.5">
-                      <n-tag size="tiny" :bordered="false" :type="h.status === 'success' ? 'success' : h.status === 'failed' ? 'error' : 'warning'">
-                        {{ h.status }}
+                      <n-tag size="tiny" :bordered="false" :type="historyTagType(h.status)">
+                        {{ historyStatusLabel(h.status) }}
                       </n-tag>
                     </td>
                     <td class="px-4 py-2.5 text-slate-400">{{ formatTime(h.started_at) }}</td>
@@ -317,6 +317,30 @@
         <div>
           <label class="block text-xs text-slate-300 mb-1">构建命令</label>
           <n-input v-model:value="repoForm.build_command" placeholder="mvn clean package -DskipTests 或 go build -o dist/app ." />
+        </div>
+        <div class="grid grid-cols-2 gap-3">
+          <div>
+            <label class="block text-xs text-slate-300 mb-1">私有仓库认证</label>
+            <n-select v-model:value="repoForm.auth_type" :options="repoAuthOptions" />
+          </div>
+          <div>
+            <label class="block text-xs text-slate-300 mb-1">HTTPS 用户名</label>
+            <n-input
+              v-model:value="repoForm.auth_username"
+              :disabled="repoForm.auth_type !== 'https_token'"
+              placeholder="git"
+            />
+          </div>
+        </div>
+        <div v-if="repoForm.auth_type === 'https_token'">
+          <label class="block text-xs text-slate-300 mb-1">HTTPS Token（仅写入，不落明文）</label>
+          <n-input
+            v-model:value="repoForm.token"
+            type="password"
+            show-password-on="click"
+            :placeholder="editingRepoId ? '留空表示保持已配置的 Token' : 'Personal Access Token'"
+          />
+          <p class="text-[11px] text-slate-500 mt-1">Token 经 KeyRing 加密落库；通过 GIT_ASKPASS 注入，要求构建节点开启 TLS。</p>
         </div>
       </div>
       <template #footer>
@@ -454,7 +478,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useMessage } from 'naive-ui'
 import { apiFetch } from '../api/client'
 
@@ -504,7 +528,11 @@ const capsData = ref<Record<string, any> | null>(null)
 const repos = ref<any[]>([])
 const showCreateRepo = ref(false)
 const editingRepoId = ref<number | null>(null)
-const repoForm = ref({ name: '', local_path: '', default_branch: 'main', build_type: 'shell', build_command: '', artifact_pattern: '' })
+const repoForm = ref({
+  name: '', local_path: '', default_branch: 'main', build_type: 'shell',
+  build_command: '', artifact_pattern: '',
+  auth_type: 'none', auth_username: '', token: '',
+})
 
 // Pipelines & Artifacts
 const pipelines = ref<any[]>([])
@@ -548,6 +576,30 @@ const buildTypeOptions = [
   { label: 'none', value: 'none' },
 ]
 
+const repoAuthOptions = [
+  { label: '公开仓库（无凭据）', value: 'none' },
+  { label: 'HTTPS Token', value: 'https_token' },
+]
+
+// Queued/running runs are in flight: the table refreshes itself until they
+// reach a terminal state, so the operator sees progress without clicking.
+function historyTagType(status: string) {
+  if (status === 'success') return 'success'
+  if (status === 'failed') return 'error'
+  if (status === 'queued' || status === 'running' || status === 'paused') return 'warning'
+  return 'default'
+}
+function historyStatusLabel(status: string) {
+  const map: Record<string, string> = {
+    queued: '排队中',
+    running: '执行中',
+    paused: '已暂停',
+    success: '成功',
+    failed: '失败',
+  }
+  return map[status] || status
+}
+
 function envTagType(env: string) {
   if (env === 'prod') return 'error'
   if (env === 'staging') return 'warning'
@@ -579,7 +631,26 @@ async function fetchPipelines() {
 async function fetchHistories() {
   const resp = await apiFetch<{ items: any[] }>('/api/deploy-histories')
   histories.value = resp.items || []
+  scheduleHistoryPoll()
 }
+
+// Poll while any run is queued/running so the console reflects background
+// progress (pipeline_run is asynchronous: code=accepted + history_id).
+const historyPollTimer = ref<ReturnType<typeof setTimeout> | null>(null)
+function scheduleHistoryPoll() {
+  if (historyPollTimer.value) {
+    clearTimeout(historyPollTimer.value)
+    historyPollTimer.value = null
+  }
+  const active = histories.value.some((h) => h.status === 'queued' || h.status === 'running')
+  if (!active) return
+  historyPollTimer.value = setTimeout(() => {
+    fetchHistories().catch(() => { /* next tick retries */ })
+  }, 2500)
+}
+onUnmounted(() => {
+  if (historyPollTimer.value) clearTimeout(historyPollTimer.value)
+})
 
 function openCreateNode() {
   editingNodeId.value = null
@@ -701,7 +772,11 @@ async function handleDeleteNode(node: any) {
 
 function openCreateRepo() {
   editingRepoId.value = null
-  repoForm.value = { name: '', local_path: '', default_branch: 'main', build_type: 'shell', build_command: '', artifact_pattern: '' }
+  repoForm.value = {
+    name: '', local_path: '', default_branch: 'main', build_type: 'shell',
+    build_command: '', artifact_pattern: '',
+    auth_type: 'none', auth_username: '', token: '',
+  }
   showCreateRepo.value = true
 }
 function openEditRepo(r: any) {
@@ -713,6 +788,10 @@ function openEditRepo(r: any) {
     build_type: r.build_type,
     build_command: r.build_command || '',
     artifact_pattern: r.artifact_pattern || '',
+    auth_type: r.auth_type || 'none',
+    auth_username: r.auth_username || '',
+    // The token is write-only: the API never returns it.
+    token: '',
   }
   showCreateRepo.value = true
 }
@@ -818,10 +897,15 @@ async function runPipeline(pl: any) {
   runningPipelineId.value = pl.id
   try {
     const resp = await apiFetch<{ data: any }>(`/api/pipelines/${pl.id}/run`, { method: 'POST', body: JSON.stringify({}) })
-    if (resp.data?.code === 'approval_required') {
-      message.info(`已提交人工审批（#${resp.data.approval_id}），审批通过后自动执行`)
+    const data = resp.data || {}
+    if (data.code === 'approval_required') {
+      message.info(`已提交人工审批（#${data.approval_id}），审批通过后自动执行`)
+    } else if (data.code === 'accepted') {
+      message.info(`已入队（history #${data.history_id ?? data.result?.history_id}），后台执行中，状态会自动刷新`)
+    } else if (data.code === 'busy') {
+      message.warning(`该流水线已有执行中的任务（history #${data.history_id ?? data.result?.history_id}），请等待其完成`)
     } else {
-      message.info(`流水线执行结束：${resp.data?.history?.status || 'done'}`)
+      message.info(`流水线执行结束：${data.history?.status || 'done'}`)
     }
     await fetchHistories()
   } catch (err: any) {
@@ -848,8 +932,11 @@ async function rollbackArtifact(a: any) {
       method: 'POST',
       body: JSON.stringify({ artifact_id: a.id }),
     })
-    if (resp.data?.code === 'approval_required') {
-      message.info(`回滚已提交人工审批（#${resp.data.approval_id}），审批通过后自动执行`)
+    const data = resp.data || {}
+    if (data.code === 'approval_required') {
+      message.info(`回滚已提交人工审批（#${data.approval_id}），审批通过后自动执行`)
+    } else if (data.code === 'accepted') {
+      message.info(`回滚已入队（history #${data.history_id ?? data.result?.history_id}），后台执行中`)
     } else {
       message.success('回滚执行完成')
     }

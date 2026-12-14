@@ -3,8 +3,10 @@ package server
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"aegis-mcp/internal/gateway"
 	"aegis-mcp/internal/model"
@@ -93,19 +95,13 @@ func (p *OpsProvider) Invoke(ctx context.Context, req gateway.CallRequest) (gate
 		if strings.EqualFold(req.ActorType, "user") {
 			trigger = "manual"
 		}
-		res, err := p.pipelineSvc.Run(ctx, pid, argStr(args, "branch"), trigger, req.ActorName)
+		// A long build must not block the MCP call: enqueue, return the
+		// history_id, and let the caller poll pipeline_status.
+		accepted, err := p.pipelineSvc.Enqueue(ctx, pid, argStr(args, "branch"), trigger, req.ActorName, argStr(args, "idempotency_key"))
 		if err != nil {
-			return gateway.CallResult{}, err
+			return busyOrError(err)
 		}
-		if res.History.Status == "failed" {
-			return gateway.CallResult{
-				Code:        "deploy_failed",
-				Message:     "pipeline execution failed; inspect failure_logs to diagnose and fix",
-				FailureLogs: res.FailureLogs,
-				Data:        res,
-			}, nil
-		}
-		return gateway.CallResult{Code: "ok", Message: "pipeline status: " + res.History.Status, Data: res}, nil
+		return p.finishAccepted(ctx, accepted, argInt(args, "wait_seconds"))
 
 	case "pipeline_status":
 		hid := uint(argInt(args, "history_id"))
@@ -146,14 +142,11 @@ func (p *OpsProvider) Invoke(ctx context.Context, req gateway.CallRequest) (gate
 		if pid == 0 {
 			return gateway.CallResult{Code: "error", Message: "pipeline_id is required"}, nil
 		}
-		res, err := p.pipelineSvc.Rollback(ctx, pid, aid, req.ActorName)
+		accepted, err := p.pipelineSvc.EnqueueRollback(ctx, pid, aid, req.ActorName, argStr(args, "idempotency_key"))
 		if err != nil {
-			return gateway.CallResult{}, err
+			return busyOrError(err)
 		}
-		if res.History.Status == "failed" {
-			return gateway.CallResult{Code: "deploy_failed", Message: "rollback failed", FailureLogs: res.FailureLogs, Data: res}, nil
-		}
-		return gateway.CallResult{Code: "ok", Message: "rollback succeeded", Data: res}, nil
+		return p.finishAccepted(ctx, accepted, argInt(args, "wait_seconds"))
 
 	case "node_list":
 		items, err := p.nodeSvc.List()
@@ -281,6 +274,67 @@ func (p *OpsProvider) Invoke(ctx context.Context, req gateway.CallRequest) (gate
 	default:
 		return gateway.CallResult{Code: "error", Message: fmt.Sprintf("unknown builtin_ops tool: %s", req.ToolName)}, nil
 	}
+}
+
+// busyOrError maps an enqueue failure to an AI-native tool result. A pipeline
+// that already has an active run is not an error: the caller simply has to
+// poll the existing history_id.
+func busyOrError(err error) (gateway.CallResult, error) {
+	var busy *service.PipelineBusyError
+	if errors.As(err, &busy) {
+		return gateway.CallResult{
+			Code:    "busy",
+			Message: busy.Error(),
+			Data: map[string]any{
+				"pipeline_id": busy.PipelineID,
+				"history_id":  busy.HistoryID,
+				"status":      busy.Status,
+			},
+		}, nil
+	}
+	return gateway.CallResult{}, err
+}
+
+// finishAccepted renders the result of a queued run. wait_seconds is a
+// compatibility convenience for simple clients: with 0 (the default) the call
+// returns immediately with code=accepted and the caller polls pipeline_status.
+func (p *OpsProvider) finishAccepted(ctx context.Context, accepted *service.PipelineAccepted, waitSeconds int) (gateway.CallResult, error) {
+	if accepted == nil {
+		return gateway.CallResult{Code: "error", Message: "pipeline enqueue returned no history"}, nil
+	}
+	if waitSeconds < 0 {
+		waitSeconds = 0
+	}
+	if waitSeconds > service.MaxPipelineWaitSeconds {
+		waitSeconds = service.MaxPipelineWaitSeconds
+	}
+	if waitSeconds == 0 {
+		msg := fmt.Sprintf("pipeline run accepted (history_id=%d, status=%s); poll pipeline_status with this history_id for the result", accepted.HistoryID, accepted.Status)
+		if accepted.Deduplicated {
+			msg = fmt.Sprintf("duplicate request: an existing run was returned (history_id=%d, status=%s); poll pipeline_status for the result", accepted.HistoryID, accepted.Status)
+		}
+		return gateway.CallResult{Code: "accepted", Message: msg, Data: accepted}, nil
+	}
+	detail, finished, err := p.pipelineSvc.WaitForRun(ctx, accepted.HistoryID, time.Duration(waitSeconds)*time.Second)
+	if err != nil {
+		return gateway.CallResult{}, err
+	}
+	if !finished {
+		return gateway.CallResult{
+			Code:    "accepted",
+			Message: fmt.Sprintf("pipeline still running after %ds (history_id=%d); poll pipeline_status for the result", waitSeconds, accepted.HistoryID),
+			Data:    detail,
+		}, nil
+	}
+	if detail.History.Status == "failed" {
+		return gateway.CallResult{
+			Code:        "deploy_failed",
+			Message:     "pipeline execution failed; inspect failure_logs to diagnose and fix",
+			FailureLogs: detail.FailureLogs,
+			Data:        detail,
+		}, nil
+	}
+	return gateway.CallResult{Code: "ok", Message: "pipeline status: " + detail.History.Status, Data: detail}, nil
 }
 
 func (p *OpsProvider) resolveNode(args map[string]any) (*model.Node, error) {

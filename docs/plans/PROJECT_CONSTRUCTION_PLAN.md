@@ -3,8 +3,8 @@
 - **文档分类**：计划类（`docs/plans/`）
 - **关联需求基线**：[PRODUCT_VISION_AND_PRD.md](../requirements/PRODUCT_VISION_AND_PRD.md)
 - **项目规范基线**：[AGENTS.md](../../AGENTS.md)
-- **文档版本**：v1.3
-- **制定日期**：2026-11-26（更新：2026-12-10）
+- **文档版本**：v1.4
+- **制定日期**：2026-11-26（更新：2026-12-12）
 
 ---
 
@@ -21,9 +21,9 @@
 | **数据层与核心模型** | `internal/database/`、`internal/model/` | ✅ 已完成 | 100% | 纯 Go SQLite（`WAL` + `busy_timeout=5000`）及 PostgreSQL 支持；15 张核心表与幂等启动种子 | 多实例配置/缓存同步（Redis Pub/Sub）待后续批次 |
 | **异步审计与限流** | `internal/audit/`、`internal/limiter/` | ✅ 已完成 | 90% | `TraceID`、`AsyncWriter[T]`、`AuditService` 查询/回放/保留清理；`MemoryLimiter` 与 `RedisLimiter` | 审计日志防篡改哈希链待企业化批次补齐 |
 | **统一 MCP 网关** | `internal/gateway/`、`internal/server/ops_provider.go` | ✅ 已完成 | 90% | Streamable HTTP `/mcp` + SSE `/sse` `/message`；Token SHA-256 鉴权、Scope/Env 校验、熔断、Policy-as-Code（含 `RiskScope` 与 3 套开箱模板，prod 高危/写操作强制人批，只读排障可按策略放行）、`OutputSanitizer`、Upstream Proxy（Streamable HTTP） | 上游真实 SSE 传输、OAuth 2.0、身份透传及私网白名单 UI 归入 Batch 3 |
-| **节点执行器 Agent** | `internal/agent/`、`cmd/agent/main.go` | ✅ 已完成 | 100% | Bearer Token 鉴权 + 全部执行 handler + 命令路径参数校验 | 构建 Runner 容器沙箱归入 Batch 2 |
+| **节点执行器 Agent** | `internal/agent/`、`cmd/agent/main.go` | ✅ 已完成 | 100% | Bearer Token 鉴权 + 全部执行 handler + 命令路径参数校验；Git HTTPS Token 经 `GIT_ASKPASS` 注入（不进 argv/URL/日志） | 构建 Runner 容器沙箱归入 Batch 2.5 |
 | **IM 交互审批与 SSO** | `internal/im/`、`internal/sso/` | ✅ 已完成 | 100% | 飞书/企微双模式（内网 `ConsoleURL` 深链跳转 + 平台原生回调验签解密）、钉钉深链模式（原生回调经 T0.6 决策暂不接入）；`AsyncRunner` 异步恢复执行（`202 Accepted`）；OIDC/飞书/钉钉 SSO | — |
-| **Server 业务与 API** | `internal/server/api/`、`internal/server/service/`、`internal/auth/` | ✅ 已完成 | 95% | JWT + RBAC、全模块 REST API、Metrics/DORA 统计与 CSV 导出、Token 轮换宽限期 | `PipelineService` 异步任务化 + 幂等键 + Git 凭据托管归入 Batch 2 |
+| **Server 业务与 API** | `internal/server/api/`、`internal/server/service/`、`internal/auth/` | ✅ 已完成 | 100% | JWT + RBAC、全模块 REST API、Metrics/DORA 统计与 CSV 导出、Token 轮换宽限期；**Pipeline 异步任务化 + 幂等键 + 启动恢复 + Git 凭据托管**（v0.5.0 WP1） | 上游 `resources/prompts` 代理与参数级策略归入 v0.6 条件批次 |
 | **Web 控制台** | `web/src/` | ✅ 已完成 | 100% | 7 菜单极简架构（含开箱策略模板库、审批深链弹窗与 `executing` 自动轮询、ConsoleURL 与 IM 回调模式设置） | — |
 
 ### 1.2 当前基线与剩余非代码项
@@ -236,8 +236,17 @@ flowchart LR
 
 > 详细拆解与验收状态见 [docs/tasks/phase-4-hardening-and-ux.md](../tasks/phase-4-hardening-and-ux.md)。
 - **Batch 1（已完成）**：IM/SSO 密钥加密落库与迁移、`execute_command` 路径参数校验、`RiskScope` + 开箱策略模板、`AsyncRunner` 异步审批与 IM 深链/原生回调、Apache-2.0 LICENSE / Tag Release / OpenAPI 3.0 契约。
-- **Batch 2（规划中）**：Pipeline 异步任务化 + 幂等键、构建 Runner 沙箱、Git 凭据托管。
+- **Batch 2（已完成，v0.5.0 WP1）**：Pipeline 异步任务化（`queued` 状态 + 独立 60 分钟执行器）、`idempotency_key` 唯一索引去重、启动中断恢复、同流水线 `busy` 互斥、Git HTTPS 凭据 KeyRing 加密 + `GIT_ASKPASS` 注入 + TLS fail-closed。
+- **Batch 2.5（规划中）**：构建 Runner 容器沙箱。
 - **Batch 3（规划中）**：上游真 SSE 传输、OAuth 2.0、调用者身份透传、私网白名单入 UI。
+
+### Phase 5：交付闭环异步化与上游治理（2026-12 起）
+
+> 详细 WBS、验收标准与执行状态见 [docs/tasks/phase-5-async-delivery-and-governance-plan.md](../tasks/phase-5-async-delivery-and-governance-plan.md)。
+- **WP0 v0.4.1 收尾（已完成）**：审计脱敏与审批参数加密、审批终态语义、XFF 可信代理、Release 校验和、钉钉原生回调降级决策（方案 B）、CI service 容器与覆盖率门禁。
+- **WP1 v0.5.0 异步交付 + Git 凭据（已完成）**：`pipeline_run`/`pipeline_rollback` 立即返回 `accepted` + `history_id`（实测 <1s），`pipeline_status` 轮询终态；同 key 重试零重复部署；同流水线并发触发返回 `busy`；重启后无幽灵任务；私有仓库 HTTPS Token 加密落库且无 TLS 时 fail-closed。
+- **WP2 IM 真实闭环（待真租户验收）**：身份绑定与三端真租户验收；钉钉话术已按方案 B 降级。
+- **WP3 上游治理 v0.6.0（条件启动）**：待至少 2 家种子客户明确需要内网 MCP 纳管后启动。
 
 ---
 

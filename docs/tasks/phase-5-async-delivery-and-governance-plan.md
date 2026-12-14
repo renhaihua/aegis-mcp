@@ -294,4 +294,36 @@ Server (KeyRing decrypt)
 | WP4 质量与发布 | 5 | 贯穿 |
 | **合计** | **77** | **约 7–9 周（不含条件批次延期）** |
 
-> 单人执行约 14–16 周。若资源只有 1 人，建议砍掉 WP3 的 T3.3/T3.6，并把 T3.4/T3.5 合并为“OAuth 静态凭据 + 文档”过渡方案。
+---
+
+## 11. 执行进展（2026-12-12）
+
+### WP0（v0.4.1 收尾）— 已完成
+
+T0.2 审计脱敏 + 审批参数加密、T0.3 审批终态语义（`deploy_failed` → `execution_failed`）、T0.4 XFF 可信代理、T0.5 Release `SHA256SUMS`、T0.6 钉钉决策（方案 B：深链，话术已统一）、T0.7 模板 replace 二次确认、T0.8 CI postgres/redis service 容器，均已落地并有单测/CI 支撑。
+
+### WP1（v0.5.0 交付闭环异步化 + 幂等 + Git 凭据）— 已完成
+
+| ID | 状态 | 落地要点 | 证据 |
+|---|---|---|---|
+| T1.1 | ✅ | `DeployHistory.Status` 新增 `queued`；`PipelineService.Enqueue`/`RunHistory` 拆分，`pipeline_run`/`pipeline_rollback` 立即返回 `{code:"accepted", history_id, status:"queued"}`；独立 `pipelineRunner`（并发 4 / 单任务 60 分钟）；同流水线互斥返回 `busy` + 当前 `history_id`；`wait_seconds`（0–30）兼容同步客户端 | `pipeline_async_test.go`、`ops_provider_async_test.go`；真实双进程实测 202 返回 <1s、后台 `queued→running→success` |
+| T1.2 | ✅ | `DeployHistory.IdempotencyKey *string` + 复合唯一索引 `(pipeline_id, idempotency_key)`（NULL 可重复）；命中直接返回原 `history_id`（`deduplicated: true`），并发冲突由唯一索引兜底回查 | 单测同 key 重复只产生 1 条 history；E2E 同 key 重试返回同一 `history_id` |
+| T1.3 | ✅ | `RecoverInterruptedRuns()` 启动时把 `queued/running` 置 `failed` 并写明原因，`paused` 保持不变，不自动重放 | 单测 + E2E：运行中 SIGKILL 重启后该 history 为 `failed` 且 `failure_logs` 含 `server restarted` |
+| T1.4 | ✅ | 审批通过后 `ExecuteApproved` 只负责入队，`result_note` 内含 `accepted` + `history_id`；`approval_status` 的 `approved` 语义=已入队，结果查 `pipeline_status` | E2E：prod 流水线 → `approval_required` → 审批 → `result_note` 含 `history_id` → 部署 `success` |
+| T1.5 | ✅ | MCP 工具 Schema 增 `idempotency_key`/`wait_seconds`；REST `/run`、`/rollback` 返回 202 `accepted` / 409 `busy`；前端部署历史显示排队中/执行中并自动轮询，仓库表单新增 HTTPS Token 配置；OpenAPI 与《AI Agent 接入指南》同步 | `ops_tool_schemas.go`、`ops_api.go`、`OpsNodesView.vue`、`openapi.yaml`、`AI_AGENT_INTEGRATION.md` |
+| T1.6 | ✅ | `Repository` 新增 `AuthType/AuthUsername/SecretCipher`；Token 经 KeyRing 加密、API 只回 `has_secret`；Agent 用 `security.GitAuthEnv` 生成 0700 `GIT_ASKPASS` 临时脚本 + 环境变量注入，输出脱敏；有凭据但节点未开 TLS 时直接 fail-closed | `repository_credential_test.go`、`git_auth_test.go`；E2E：DB 为 `enc:v1:`、API 与列表均无明文、非 TLS 节点报 `require TLS` |
+| T1.7 | ✅ | 单测/集成：状态机、幂等、busy、恢复、凭据加解密与清除；真实双进程 E2E 23 项检查全通过 | `go test ./...`、覆盖率门禁全 OK、`.tmp/e2e_async.py` 23/23 |
+| T1.8 | ✅ | README、AI 接入指南、OpenAPI、本计划与项目规划同步异步契约与凭据说明 | 见对应文档 diff |
+
+**出口（G1）现状**：入队 P95 <1s（实测毫秒级）、同 key 重试零重复部署、10 分钟级部署因异步化不再触发 120s HTTP 超时——均已验证；`v0.5.0` tag 发布可在合并后执行。
+
+### 验证中发现并修复的缺陷
+
+- **产物版本 ID 同毫秒碰撞**（`internal/agent/handler/artifact.go`）：归档 ID = `时间戳(毫秒) + sha256 前 12 位`，同一毫秒内重复部署同一份产物会命中同一目录，后一次覆盖前一次，版本被吞（表现为 retention 只保留 1 份、回滚目标丢失）。改为 `os.Mkdir` 原子占位 + 序号后缀分配唯一版本目录，新增 `artifact_unique_test.go` 回归用例（6 次极速归档必须得到 6 个版本），并以 4 个并发测试进程复跑确认不再抖动。
+
+### 尚未启动
+
+- **WP2**：IM 身份绑定（`users.im_identities_json`）与三端真租户验收矩阵，需要真实飞书/企微/钉钉租户配合，属于非代码阻塞项。
+- **WP3**：SSE 上游、私网白名单 UI、OAuth 2.1、身份透传，按计划为条件批次（需 ≥2 家种子客户明确需求）。
+
+> **工作量估算备注**：单人执行约 14–16 周。若资源只有 1 人，建议砍掉 WP3 的 T3.3/T3.6，并把 T3.4/T3.5 合并为“OAuth 静态凭据 + 文档”过渡方案。
