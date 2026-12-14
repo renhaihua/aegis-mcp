@@ -48,7 +48,13 @@
                       <n-button size="tiny" secondary :loading="checkingNodeId === node.id" @click="handleCheckHealth(node)">探活</n-button>
                       <n-button size="tiny" secondary @click="handleProbeCaps(node)">能力</n-button>
                       <n-button size="tiny" type="info" secondary @click="openConfigModal(node)">策略下发</n-button>
-                      <n-button size="tiny" type="error" quaternary @click="handleDeleteNode(node)">删除</n-button>
+                      <n-button size="tiny" secondary @click="openEditNode(node)">编辑</n-button>
+                      <n-popconfirm @positive-click="handleDeleteNode(node)">
+                        <template #trigger>
+                          <n-button size="tiny" type="error" quaternary>删除</n-button>
+                        </template>
+                        确认删除节点「{{ node.name }}」？该操作不可撤销。
+                      </n-popconfirm>
                     </td>
                   </tr>
                 </tbody>
@@ -88,7 +94,13 @@
                     <td class="px-4 py-3 font-mono text-xs text-slate-400">{{ r.artifact_pattern || '-' }}</td>
                     <td class="px-4 py-3 text-right space-x-1.5 whitespace-nowrap">
                       <n-button size="tiny" secondary @click="pullRepo(r)">拉取</n-button>
-                      <n-button size="tiny" type="error" quaternary @click="deleteRepo(r)">删除</n-button>
+                      <n-button size="tiny" secondary @click="openEditRepo(r)">编辑</n-button>
+                      <n-popconfirm @positive-click="deleteRepo(r)">
+                        <template #trigger>
+                          <n-button size="tiny" type="error" quaternary>删除</n-button>
+                        </template>
+                        确认删除仓库「{{ r.name }}」？关联流水线将无法构建。
+                      </n-popconfirm>
                     </td>
                   </tr>
                 </tbody>
@@ -129,9 +141,20 @@
                     </td>
                     <td class="px-4 py-3 text-xs text-slate-300">保留 {{ pl.artifact_retention }} 版</td>
                     <td class="px-4 py-3 text-right space-x-1.5 whitespace-nowrap">
-                      <n-button size="tiny" type="primary" secondary :loading="runningPipelineId === pl.id" @click="runPipeline(pl)">立即发布</n-button>
+                      <n-popconfirm @positive-click="runPipeline(pl)">
+                        <template #trigger>
+                          <n-button size="tiny" type="primary" secondary :loading="runningPipelineId === pl.id">立即发布</n-button>
+                        </template>
+                        确认立即发布「{{ pl.name }}」（{{ pl.environment }} 环境）？
+                      </n-popconfirm>
                       <n-button size="tiny" type="warning" secondary @click="openArtifactsModal(pl)">制品与回滚</n-button>
-                      <n-button size="tiny" type="error" quaternary @click="deletePipeline(pl)">删除</n-button>
+                      <n-button size="tiny" secondary @click="openEditPipeline(pl)">编辑</n-button>
+                      <n-popconfirm @positive-click="deletePipeline(pl)">
+                        <template #trigger>
+                          <n-button size="tiny" type="error" quaternary>删除</n-button>
+                        </template>
+                        确认删除流水线「{{ pl.name }}」？部署历史与制品归档将一并移除。
+                      </n-popconfirm>
                     </td>
                   </tr>
                 </tbody>
@@ -167,8 +190,8 @@
                     <td class="px-4 py-2.5 font-mono text-slate-300">Pipeline #{{ h.pipeline_id }}</td>
                     <td class="px-4 py-2.5 text-slate-300">{{ h.trigger_type }} · {{ h.actor_name || '-' }}</td>
                     <td class="px-4 py-2.5">
-                      <n-tag size="tiny" :bordered="false" :type="h.status === 'success' ? 'success' : h.status === 'failed' ? 'error' : 'warning'">
-                        {{ h.status }}
+                      <n-tag size="tiny" :bordered="false" :type="historyTagType(h.status)">
+                        {{ historyStatusLabel(h.status) }}
                       </n-tag>
                     </td>
                     <td class="px-4 py-2.5 text-slate-400">{{ formatTime(h.started_at) }}</td>
@@ -185,8 +208,8 @@
       </n-tab-pane>
     </n-tabs>
 
-    <!-- 添加节点 Modal -->
-    <n-modal v-model:show="showCreateNode" preset="card" title="添加 Aegis Agent 节点" style="width: 480px">
+    <!-- 添加/编辑节点 Modal -->
+    <n-modal v-model:show="showCreateNode" preset="card" :title="editingNodeId ? '编辑 Aegis Agent 节点' : '添加 Aegis Agent 节点'" style="width: 480px">
       <div class="space-y-3">
         <div>
           <label class="block text-xs text-slate-300 mb-1">节点名称</label>
@@ -214,13 +237,17 @@
         </div>
         <div>
           <label class="block text-xs text-slate-300 mb-1">Agent Token</label>
-          <n-input v-model:value="nodeForm.token" type="password" show-password-on="click" placeholder="与 aegis-agent.yaml 中一致" />
+          <n-input v-model:value="nodeForm.token" type="password" show-password-on="click" :placeholder="editingNodeId ? '留空表示不修改现有 Token' : '与 aegis-agent.yaml 中一致'" />
+        </div>
+        <div class="flex items-center justify-between">
+          <label class="block text-xs text-slate-300">使用 HTTPS / TLS</label>
+          <n-switch v-model:value="nodeForm.tls" />
         </div>
       </div>
       <template #footer>
         <div class="flex justify-end gap-2">
           <n-button @click="showCreateNode = false">取消</n-button>
-          <n-button type="primary" :loading="submitting" @click="handleCreateNode">保存节点</n-button>
+          <n-button type="primary" :loading="submitting" @click="handleCreateNode">{{ editingNodeId ? '保存修改' : '保存节点' }}</n-button>
         </div>
       </template>
     </n-modal>
@@ -260,8 +287,8 @@
       </div>
     </n-modal>
 
-    <!-- 添加仓库 Modal -->
-    <n-modal v-model:show="showCreateRepo" preset="card" title="添加代码仓库" style="width: 540px">
+    <!-- 添加/编辑仓库 Modal -->
+    <n-modal v-model:show="showCreateRepo" preset="card" :title="editingRepoId ? '编辑代码仓库' : '添加代码仓库'" style="width: 540px">
       <div class="space-y-3">
         <div class="grid grid-cols-2 gap-3">
           <div>
@@ -291,17 +318,41 @@
           <label class="block text-xs text-slate-300 mb-1">构建命令</label>
           <n-input v-model:value="repoForm.build_command" placeholder="mvn clean package -DskipTests 或 go build -o dist/app ." />
         </div>
+        <div class="grid grid-cols-2 gap-3">
+          <div>
+            <label class="block text-xs text-slate-300 mb-1">私有仓库认证</label>
+            <n-select v-model:value="repoForm.auth_type" :options="repoAuthOptions" />
+          </div>
+          <div>
+            <label class="block text-xs text-slate-300 mb-1">HTTPS 用户名</label>
+            <n-input
+              v-model:value="repoForm.auth_username"
+              :disabled="repoForm.auth_type !== 'https_token'"
+              placeholder="git"
+            />
+          </div>
+        </div>
+        <div v-if="repoForm.auth_type === 'https_token'">
+          <label class="block text-xs text-slate-300 mb-1">HTTPS Token（仅写入，不落明文）</label>
+          <n-input
+            v-model:value="repoForm.token"
+            type="password"
+            show-password-on="click"
+            :placeholder="editingRepoId ? '留空表示保持已配置的 Token' : 'Personal Access Token'"
+          />
+          <p class="text-[11px] text-slate-500 mt-1">Token 经 KeyRing 加密落库；通过 GIT_ASKPASS 注入，要求构建节点开启 TLS。</p>
+        </div>
       </div>
       <template #footer>
         <div class="flex justify-end gap-2">
           <n-button @click="showCreateRepo = false">取消</n-button>
-          <n-button type="primary" :loading="submitting" @click="handleCreateRepo">保存仓库</n-button>
+          <n-button type="primary" :loading="submitting" @click="handleCreateRepo">{{ editingRepoId ? '保存修改' : '保存仓库' }}</n-button>
         </div>
       </template>
     </n-modal>
 
-    <!-- 新建流水线 Modal -->
-    <n-modal v-model:show="showCreatePipeline" preset="card" title="新建部署流水线" style="width: 580px">
+    <!-- 新建/编辑流水线 Modal -->
+    <n-modal v-model:show="showCreatePipeline" preset="card" :title="editingPipelineId ? '编辑部署流水线' : '新建部署流水线'" style="width: 620px">
       <div class="space-y-3">
         <div class="grid grid-cols-2 gap-3">
           <div>
@@ -309,8 +360,10 @@
             <n-input v-model:value="pipelineForm.name" placeholder="orders-test-deploy" />
           </div>
           <div>
-            <label class="block text-xs text-slate-300 mb-1">环境</label>
-            <n-select v-model:value="pipelineForm.environment" :options="envOptions" />
+            <label class="block text-xs text-slate-300 mb-1">环境（由目标节点自动推导）</label>
+            <div class="h-8 flex items-center">
+              <n-tag size="small" :bordered="false" :type="envTagType(derivedPipelineEnv)">{{ derivedPipelineEnv }}</n-tag>
+            </div>
           </div>
         </div>
         <div class="grid grid-cols-2 gap-3">
@@ -326,7 +379,10 @@
         <div class="grid grid-cols-2 gap-3">
           <div>
             <label class="block text-xs text-slate-300 mb-1">目标制品部署路径</label>
-            <n-input v-model:value="pipelineForm.deploy_path" placeholder="/opt/app/service.jar" />
+            <n-input v-model:value="pipelineForm.deploy_path" placeholder="/opt/app/service.jar 或 /opt/app/" />
+            <div class="mt-1 text-[11px] text-slate-500">
+              写完整文件名则直接覆盖该文件；以 <code>/</code> 结尾表示把制品放进该目录并保留制品原名。目标已存在且是目录时会拒绝上传，避免误删应用目录。
+            </div>
           </div>
           <div>
             <label class="block text-xs text-slate-300 mb-1">服务日志路径（失败自诊断自动抓取）</label>
@@ -337,11 +393,29 @@
           <label class="block text-xs text-slate-300 mb-1">部署 / 重启命令</label>
           <n-input v-model:value="pipelineForm.deploy_command" placeholder="systemctl restart orders-service" />
         </div>
+        <div class="grid grid-cols-2 gap-3">
+          <div>
+            <label class="block text-xs text-slate-300 mb-1">构建节点（可选，留空则服务端本地构建）</label>
+            <n-select v-model:value="pipelineForm.build_node_id" clearable :options="nodes.map((n) => ({ label: `${n.name} (${n.environment})`, value: n.id }))" placeholder="选择远程构建节点" />
+          </div>
+          <div>
+            <label class="block text-xs text-slate-300 mb-1">制品保留版本数</label>
+            <n-input-number v-model:value="pipelineForm.artifact_retention" :min="1" :max="100" class="w-full" />
+          </div>
+        </div>
+        <div>
+          <label class="block text-xs text-slate-300 mb-1">健康门禁 JSON（可选）</label>
+          <n-input v-model:value="pipelineForm.health_check_json" type="textarea" :rows="2" placeholder='{"enabled":true,"type":"log","log_path":"/var/log/app/service.log","pattern":"Started","timeout_seconds":30}' />
+        </div>
+        <div>
+          <label class="block text-xs text-slate-300 mb-1">分批发布 JSON（可选，例如 {"batch_size":2,"interval_seconds":5}）</label>
+          <n-input v-model:value="pipelineForm.batch_config_json" type="textarea" :rows="2" placeholder='{"batch_size":2,"interval_seconds":5}' />
+        </div>
       </div>
       <template #footer>
         <div class="flex justify-end gap-2">
           <n-button @click="showCreatePipeline = false">取消</n-button>
-          <n-button type="primary" :loading="submitting" @click="handleCreatePipeline">创建流水线</n-button>
+          <n-button type="primary" :loading="submitting" @click="handleCreatePipeline">{{ editingPipelineId ? '保存修改' : '创建流水线' }}</n-button>
         </div>
       </template>
     </n-modal>
@@ -364,6 +438,31 @@
     <n-drawer v-model:show="showHistoryDetail" :width="560" placement="right" close-on-esc>
       <n-drawer-content :title="`部署详情 · #${historyDetail?.history.id || ''}`" closable>
         <div v-if="historyDetail" class="space-y-4 text-xs">
+          <div v-if="historyDetail.nodes && historyDetail.nodes.length" class="space-y-1">
+            <div class="font-medium text-slate-300">节点分批执行结果</div>
+            <div class="rounded-lg border border-slate-800 overflow-hidden">
+              <table class="w-full text-left text-[11px]">
+                <thead class="bg-slate-900/90 text-slate-400">
+                  <tr>
+                    <th class="px-3 py-2 font-medium">批次</th>
+                    <th class="px-3 py-2 font-medium">节点</th>
+                    <th class="px-3 py-2 font-medium">状态</th>
+                    <th class="px-3 py-2 font-medium">信息</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-800/70">
+                  <tr v-for="n in historyDetail.nodes" :key="n.id">
+                    <td class="px-3 py-2 font-mono text-slate-300">{{ n.batch_index }}</td>
+                    <td class="px-3 py-2 font-mono text-slate-300">{{ n.node_name || ('#' + n.node_id) }}</td>
+                    <td class="px-3 py-2">
+                      <n-tag size="tiny" :bordered="false" :type="n.status === 'success' ? 'success' : n.status === 'failed' ? 'error' : 'warning'">{{ n.status }}</n-tag>
+                    </td>
+                    <td class="px-3 py-2 text-slate-400 break-all">{{ n.health_status }}{{ n.failure_logs ? ' · ' + n.failure_logs.slice(0, 120) : '' }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
           <div v-if="historyDetail.failure_logs" class="space-y-1">
             <div class="font-medium text-rose-300">AI-Native 失败自诊断报错片段</div>
             <pre class="p-3 rounded-lg bg-rose-950/30 border border-rose-500/30 font-mono text-[11px] text-rose-200 whitespace-pre-wrap break-all">{{ historyDetail.failure_logs }}</pre>
@@ -379,7 +478,7 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useMessage } from 'naive-ui'
 import { apiFetch } from '../api/client'
 
@@ -387,13 +486,36 @@ const message = useMessage()
 const activeTab = ref('nodes')
 const submitting = ref(false)
 
+// The backend derives a pipeline's environment from its target nodes; the UI
+// mirrors that rule so operators see the authoritative value before saving.
+const envRank: Record<string, number> = {
+  dev: 20, development: 20, test: 50, testing: 50, uat: 60, pre: 65, preprod: 65,
+  staging: 80, stage: 80, prod: 100, production: 100,
+}
+const derivedPipelineEnv = computed(() => {
+  let best = ''
+  let rank = -1
+  for (const id of pipelineForm.value.target_node_ids) {
+    const node = nodes.value.find((n: any) => n.id === id)
+    if (!node) continue
+    const env = String(node.environment || '').toLowerCase()
+    const r = envRank[env] ?? 70
+    if (r > rank) {
+      rank = r
+      best = env
+    }
+  }
+  return best || 'test'
+})
+
 // Nodes
 const nodes = ref<any[]>([])
 const loadingNodes = ref(false)
 const batchChecking = ref(false)
 const checkingNodeId = ref<number | null>(null)
 const showCreateNode = ref(false)
-const nodeForm = ref({ name: '', host: '127.0.0.1', port: 9100, environment: 'dev', group_name: 'default', token: '' })
+const editingNodeId = ref<number | null>(null)
+const nodeForm = ref({ name: '', host: '127.0.0.1', port: 9100, environment: 'dev', group_name: 'default', token: '', tls: false })
 const activeNode = ref<any>(null)
 const showConfig = ref(false)
 const loadingConfig = ref(false)
@@ -405,20 +527,30 @@ const capsData = ref<Record<string, any> | null>(null)
 // Repos
 const repos = ref<any[]>([])
 const showCreateRepo = ref(false)
-const repoForm = ref({ name: '', local_path: '', default_branch: 'main', build_type: 'shell', build_command: '', artifact_pattern: '' })
+const editingRepoId = ref<number | null>(null)
+const repoForm = ref({
+  name: '', local_path: '', default_branch: 'main', build_type: 'shell',
+  build_command: '', artifact_pattern: '',
+  auth_type: 'none', auth_username: '', token: '',
+})
 
 // Pipelines & Artifacts
 const pipelines = ref<any[]>([])
 const showCreatePipeline = ref(false)
+const editingPipelineId = ref<number | null>(null)
 const runningPipelineId = ref<number | null>(null)
 const pipelineForm = ref({
   name: '',
   environment: 'test',
   repository_id: null as number | null,
+  build_node_id: null as number | null,
   target_node_ids: [] as number[],
   deploy_path: '',
   deploy_command: '',
   log_path: '',
+  health_check_json: '',
+  batch_config_json: '',
+  artifact_retention: 5,
 })
 const showArtifacts = ref(false)
 const activePipeline = ref<any>(null)
@@ -443,6 +575,30 @@ const buildTypeOptions = [
   { label: 'node', value: 'node' },
   { label: 'none', value: 'none' },
 ]
+
+const repoAuthOptions = [
+  { label: '公开仓库（无凭据）', value: 'none' },
+  { label: 'HTTPS Token', value: 'https_token' },
+]
+
+// Queued/running runs are in flight: the table refreshes itself until they
+// reach a terminal state, so the operator sees progress without clicking.
+function historyTagType(status: string) {
+  if (status === 'success') return 'success'
+  if (status === 'failed') return 'error'
+  if (status === 'queued' || status === 'running' || status === 'paused') return 'warning'
+  return 'default'
+}
+function historyStatusLabel(status: string) {
+  const map: Record<string, string> = {
+    queued: '排队中',
+    running: '执行中',
+    paused: '已暂停',
+    success: '成功',
+    failed: '失败',
+  }
+  return map[status] || status
+}
 
 function envTagType(env: string) {
   if (env === 'prod') return 'error'
@@ -475,21 +631,58 @@ async function fetchPipelines() {
 async function fetchHistories() {
   const resp = await apiFetch<{ items: any[] }>('/api/deploy-histories')
   histories.value = resp.items || []
+  scheduleHistoryPoll()
 }
 
+// Poll while any run is queued/running so the console reflects background
+// progress (pipeline_run is asynchronous: code=accepted + history_id).
+const historyPollTimer = ref<ReturnType<typeof setTimeout> | null>(null)
+function scheduleHistoryPoll() {
+  if (historyPollTimer.value) {
+    clearTimeout(historyPollTimer.value)
+    historyPollTimer.value = null
+  }
+  const active = histories.value.some((h) => h.status === 'queued' || h.status === 'running')
+  if (!active) return
+  historyPollTimer.value = setTimeout(() => {
+    fetchHistories().catch(() => { /* next tick retries */ })
+  }, 2500)
+}
+onUnmounted(() => {
+  if (historyPollTimer.value) clearTimeout(historyPollTimer.value)
+})
+
 function openCreateNode() {
-  nodeForm.value = { name: '', host: '127.0.0.1', port: 9100, environment: 'dev', group_name: 'default', token: '' }
+  editingNodeId.value = null
+  nodeForm.value = { name: '', host: '127.0.0.1', port: 9100, environment: 'dev', group_name: 'default', token: '', tls: false }
+  showCreateNode.value = true
+}
+function openEditNode(node: any) {
+  editingNodeId.value = node.id
+  nodeForm.value = {
+    name: node.name,
+    host: node.host,
+    port: node.port,
+    environment: node.environment,
+    group_name: node.group_name || '',
+    token: '',
+    tls: !!node.tls,
+  }
   showCreateNode.value = true
 }
 async function handleCreateNode() {
   submitting.value = true
   try {
-    await apiFetch('/api/nodes', { method: 'POST', body: JSON.stringify(nodeForm.value) })
-    message.success('节点已添加')
+    const isEdit = editingNodeId.value !== null
+    const path = isEdit ? `/api/nodes/${editingNodeId.value}` : '/api/nodes'
+    const body: Record<string, any> = { ...nodeForm.value }
+    if (isEdit && !body.token) delete body.token
+    await apiFetch(path, { method: isEdit ? 'PUT' : 'POST', body: JSON.stringify(body) })
+    message.success(isEdit ? '节点已更新' : '节点已添加')
     showCreateNode.value = false
     await fetchNodes()
   } catch (err: any) {
-    message.error(err?.message || '添加失败')
+    message.error(err?.message || '保存失败')
   } finally {
     submitting.value = false
   }
@@ -578,18 +771,41 @@ async function handleDeleteNode(node: any) {
 }
 
 function openCreateRepo() {
-  repoForm.value = { name: '', local_path: '', default_branch: 'main', build_type: 'shell', build_command: '', artifact_pattern: '' }
+  editingRepoId.value = null
+  repoForm.value = {
+    name: '', local_path: '', default_branch: 'main', build_type: 'shell',
+    build_command: '', artifact_pattern: '',
+    auth_type: 'none', auth_username: '', token: '',
+  }
+  showCreateRepo.value = true
+}
+function openEditRepo(r: any) {
+  editingRepoId.value = r.id
+  repoForm.value = {
+    name: r.name,
+    local_path: r.local_path,
+    default_branch: r.default_branch,
+    build_type: r.build_type,
+    build_command: r.build_command || '',
+    artifact_pattern: r.artifact_pattern || '',
+    auth_type: r.auth_type || 'none',
+    auth_username: r.auth_username || '',
+    // The token is write-only: the API never returns it.
+    token: '',
+  }
   showCreateRepo.value = true
 }
 async function handleCreateRepo() {
   submitting.value = true
   try {
-    await apiFetch('/api/repositories', { method: 'POST', body: JSON.stringify(repoForm.value) })
-    message.success('仓库已添加')
+    const isEdit = editingRepoId.value !== null
+    const path = isEdit ? `/api/repositories/${editingRepoId.value}` : '/api/repositories'
+    await apiFetch(path, { method: isEdit ? 'PUT' : 'POST', body: JSON.stringify(repoForm.value) })
+    message.success(isEdit ? '仓库已更新' : '仓库已添加')
     showCreateRepo.value = false
     await fetchRepos()
   } catch (err: any) {
-    message.error(err?.message || '添加仓库失败')
+    message.error(err?.message || '保存仓库失败')
   } finally {
     submitting.value = false
   }
@@ -609,37 +825,70 @@ async function deleteRepo(r: any) {
 }
 
 function openCreatePipeline() {
+  editingPipelineId.value = null
   pipelineForm.value = {
     name: '',
     environment: 'test',
     repository_id: repos.value[0]?.id || null,
+    build_node_id: null,
     target_node_ids: [],
     deploy_path: '',
     deploy_command: '',
     log_path: '',
+    health_check_json: '',
+    batch_config_json: '',
+    artifact_retention: 5,
+  }
+  showCreatePipeline.value = true
+}
+function openEditPipeline(pl: any) {
+  editingPipelineId.value = pl.id
+  let targetIds: number[] = []
+  try {
+    targetIds = JSON.parse(pl.target_node_ids_json || '[]')
+  } catch {
+    targetIds = []
+  }
+  pipelineForm.value = {
+    name: pl.name,
+    environment: pl.environment,
+    repository_id: pl.repository_id || null,
+    build_node_id: pl.build_node_id || null,
+    target_node_ids: Array.isArray(targetIds) ? targetIds : [],
+    deploy_path: pl.deploy_path || '',
+    deploy_command: pl.deploy_command || '',
+    log_path: pl.log_path || '',
+    health_check_json: pl.health_check_json || '',
+    batch_config_json: pl.batch_config_json || '',
+    artifact_retention: pl.artifact_retention || 5,
   }
   showCreatePipeline.value = true
 }
 async function handleCreatePipeline() {
   submitting.value = true
   try {
-    await apiFetch('/api/pipelines', {
-      method: 'POST',
+    const isEdit = editingPipelineId.value !== null
+    const path = isEdit ? `/api/pipelines/${editingPipelineId.value}` : '/api/pipelines'
+    await apiFetch(path, {
+      method: isEdit ? 'PUT' : 'POST',
       body: JSON.stringify({
         name: pipelineForm.value.name,
-        environment: pipelineForm.value.environment,
         repository_id: pipelineForm.value.repository_id || 0,
+        build_node_id: pipelineForm.value.build_node_id || 0,
         target_node_ids_json: JSON.stringify(pipelineForm.value.target_node_ids),
         deploy_path: pipelineForm.value.deploy_path,
         deploy_command: pipelineForm.value.deploy_command,
         log_path: pipelineForm.value.log_path,
+        health_check_json: pipelineForm.value.health_check_json,
+        batch_config_json: pipelineForm.value.batch_config_json,
+        artifact_retention: pipelineForm.value.artifact_retention,
       }),
     })
-    message.success('流水线已创建')
+    message.success(isEdit ? '流水线已更新' : '流水线已创建')
     showCreatePipeline.value = false
     await fetchPipelines()
   } catch (err: any) {
-    message.error(err?.message || '创建失败')
+    message.error(err?.message || '保存失败')
   } finally {
     submitting.value = false
   }
@@ -648,7 +897,16 @@ async function runPipeline(pl: any) {
   runningPipelineId.value = pl.id
   try {
     const resp = await apiFetch<{ data: any }>(`/api/pipelines/${pl.id}/run`, { method: 'POST', body: JSON.stringify({}) })
-    message.info(`流水线执行结束：${resp.data?.history?.status || 'done'}`)
+    const data = resp.data || {}
+    if (data.code === 'approval_required') {
+      message.info(`已提交人工审批（#${data.approval_id}），审批通过后自动执行`)
+    } else if (data.code === 'accepted') {
+      message.info(`已入队（history #${data.history_id ?? data.result?.history_id}），后台执行中，状态会自动刷新`)
+    } else if (data.code === 'busy') {
+      message.warning(`该流水线已有执行中的任务（history #${data.history_id ?? data.result?.history_id}），请等待其完成`)
+    } else {
+      message.info(`流水线执行结束：${data.history?.status || 'done'}`)
+    }
     await fetchHistories()
   } catch (err: any) {
     message.error(err?.message || '执行失败')
@@ -670,11 +928,18 @@ async function openArtifactsModal(pl: any) {
 async function rollbackArtifact(a: any) {
   if (!activePipeline.value) return
   try {
-    await apiFetch(`/api/pipelines/${activePipeline.value.id}/rollback`, {
+    const resp = await apiFetch<{ data: any }>(`/api/pipelines/${activePipeline.value.id}/rollback`, {
       method: 'POST',
       body: JSON.stringify({ artifact_id: a.id }),
     })
-    message.success('回滚执行完成')
+    const data = resp.data || {}
+    if (data.code === 'approval_required') {
+      message.info(`回滚已提交人工审批（#${data.approval_id}），审批通过后自动执行`)
+    } else if (data.code === 'accepted') {
+      message.info(`回滚已入队（history #${data.history_id ?? data.result?.history_id}），后台执行中`)
+    } else {
+      message.success('回滚执行完成')
+    }
     showArtifacts.value = false
     await fetchHistories()
   } catch (err: any) {
@@ -688,8 +953,12 @@ async function openHistoryDetail(h: any) {
 }
 async function continueBatch(h: any) {
   try {
-    await apiFetch(`/api/deploy-histories/${h.id}/continue`, { method: 'POST' })
-    message.success('已续跑下一批节点')
+    const resp = await apiFetch<{ data: any }>(`/api/deploy-histories/${h.id}/continue`, { method: 'POST' })
+    if (resp.data?.code === 'approval_required') {
+      message.info(`续跑已提交人工审批（#${resp.data.approval_id}），审批通过后自动执行`)
+    } else {
+      message.success('已续跑下一批节点')
+    }
     await fetchHistories()
   } catch (err: any) {
     message.error(err?.message || '续跑失败')

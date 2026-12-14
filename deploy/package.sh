@@ -83,7 +83,7 @@ build_bin() {
   (
     cd "$ROOT_DIR"
     CGO_ENABLED=0 GOOS=linux GOARCH="$arch" \
-      go build -trimpath -ldflags "-s -w" -o "$out" "$pkg"
+      go build -trimpath -ldflags "-s -w -X aegis-mcp/internal/version.Version=$VERSION" -o "$out" "$pkg"
   )
 }
 
@@ -128,6 +128,10 @@ for arch in "${ARCHES[@]}"; do
   sha256_of "$DIST_DIR/aegis-mcp-${VERSION}-linux-${arch}.tar.gz" >> "$CHECKSUM_FILE"
 done
 log_step "已生成校验文件: $CHECKSUM_FILE"
+
+# 同时产出标准命名的 SHA256SUMS（GitHub Release 附件与通用 `sha256sum -c` 约定）
+cp "$CHECKSUM_FILE" "$DIST_DIR/SHA256SUMS"
+log_info "已生成: $DIST_DIR/SHA256SUMS"
 
 # ---------------------------------------------------------------------------
 # 5. 结果汇总

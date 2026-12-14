@@ -3,28 +3,28 @@
 - **文档分类**：计划类（`docs/plans/`）
 - **关联需求基线**：[PRODUCT_VISION_AND_PRD.md](../requirements/PRODUCT_VISION_AND_PRD.md)
 - **项目规范基线**：[AGENTS.md](../../AGENTS.md)
-- **文档版本**：v1.1
-- **制定日期**：2026-11-26（更新：2026-11-27）
+- **文档版本**：v1.4
+- **制定日期**：2026-11-26（更新：2026-12-12）
 
 ---
 
 ## 一、现有建设进展全景盘点
 
-截至 2026-11-27，`aegis-mcp` 已完成 **Phase 0、Phase 1、Phase 2、Phase 3 的全部代码研发与工程交付**（核心网关、Built-in Ops Runtime、Agent 执行器、Upstream MCP Proxy、IM 交互审批、Output Sanitizer 动态脱敏、SSO 单点登录、PostgreSQL + Redis 高可用支持、离线一键部署包、Docker 编排及 7 菜单极简 Web 控制台均已落地并接入测试）。仅余两项非代码/外部运营交付物待后续推进：**演示视频录制** 与 **3+ 外部种子团队试用验证**。
+截至 2026-12-10，`aegis-mcp` 已完成 **Phase 0–3** 研发与 **Phase 4 (Batch 1) 安全债清零及开箱体验加固**（见 [docs/tasks/phase-4-hardening-and-ux.md](../tasks/phase-4-hardening-and-ux.md)）。当前定位聚焦「**面向内网 VM / 物理机团队的 AI 运维交付闭环 + 轻量 MCP 安全治理网关**」；上游 SSE/OAuth、Pipeline 异步幂等与企业级多实例集群同步/防篡改审计哈希链规划在后续批次演进。
 
 ### 1.1 各模块成熟度矩阵
 
-| 模块 / 层级 | 代码位置 | 状态 | 完成度 | 已落地能力 | 当前核心缺口 |
+| 模块 / 层级 | 代码位置 | 状态 | 完成度 | 已落地能力 | 当前边界与后续演进 |
 |---|---|---:|---:|---|---|
-| **工程规范与构建** | `AGENTS.md`、`Makefile`、`deploy/`、`Dockerfile`、`docker-compose.yml` | ✅ 已完成 | 100% | 双端配置模板、交叉编译、离线部署包脚本（amd64/arm64）、Docker 编排与快速上手/Agent 接入指南 | — |
-| **安全守卫底座** | `internal/security/` | ✅ 已完成 | 100% | `PathGuard`、`CommandGuard`、`SQLGuard`、`AES-256-GCM` 凭据加密，全量挂接于 Agent、OpsProvider 与 UpstreamService | — |
-| **数据层与核心模型** | `internal/database/`、`internal/model/` | ✅ 已完成 | 100% | 纯 Go SQLite（`WAL` + `busy_timeout=5000` + `foreign_keys=ON`）及 PostgreSQL 支持；15 张核心表（含 `DeployHistoryNode`）与幂等启动种子 | — |
-| **异步审计与限流** | `internal/audit/`、`internal/limiter/` | ✅ 已完成 | 100% | `TraceID`、`AsyncWriter[T]`、`AuditService` 查询/回放/保留清理；`MemoryLimiter` 与 `RedisLimiter`（滑动窗口+日预算） | — |
-| **统一 MCP 网关** | `internal/gateway/`、`internal/server/ops_provider.go` | ✅ 已完成 | 100% | Streamable HTTP `/mcp` + SSE `/sse` `/message`；Token SHA-256 鉴权与 IP 锁定、Scope/Env 校验、熔断、Policy-as-Code 引擎、审批挂起与恢复、`UpstreamMCPProxy`、`OutputSanitizer` 热更新、`BuiltinOpsProvider` 15 工具 + 核心工具 | — |
-| **节点执行器 Agent** | `internal/agent/`、`cmd/agent/main.go` | ✅ 已完成 | 100% | Bearer Token 鉴权 + 全部执行 handler（`exec`/`upload`/`chunk`/`assemble`/`file`/`dir`/`log/search`/`log/tail-errors`/`git`/`mvn`/`healthcheck`/`artifact`/`config` 热切换） | — |
-| **IM 交互审批与 SSO** | `internal/im/`、`internal/sso/` | ✅ 已完成 | 100% | 钉钉/飞书/企微审批卡片异步推送（3 次重试）、测试推送、回调验签与审批人身份映射；OIDC/飞书/钉钉 SSO 单点登录 | — |
-| **Server 业务与 API** | `internal/server/api/`、`internal/server/service/`、`internal/auth/` | ✅ 已完成 | 100% | JWT + RBAC 中间件、7 模块完整 REST API、Metrics/DORA 统计与 CSV 导出、AgentClient 全链路审计 | — |
-| **Web 控制台** | `web/src/` | ✅ 已完成 | 100% | Vue 3 + TS + Tailwind + Naive UI 暗色/浅色双主题；登录/首次改密/SSO 回调及完整 7 菜单业务页面（含 AI 自治看板、一屏回放、脱敏规则热管理、IM 测试推送） | — |
+| **工程规范与开源基建** | `AGENTS.md`、`LICENSE`、`Makefile`、`deploy/`、`docs/design/openapi.yaml` | ✅ 已完成 | 100% | Apache-2.0 协议、CI + Tag Release 工作流、OpenAPI 3.0 契约、离线安装包（amd64/arm64）、Docker 编排 | — |
+| **安全守卫底座** | `internal/security/` | ✅ 已完成 | 100% | `PathGuard`（含软链 fail-closed）、`CommandGuard` + `ValidateCommandPaths`（防止 `cat /etc/hosts` 越权）、`SQLGuard`、`ParseShellArgv`、进程组超时强杀、出站 SSRF 校验、HKDF + `enc:v1:` 静态加密（含 IM/SSO 密钥加密落库与存量迁移） | — |
+| **数据层与核心模型** | `internal/database/`、`internal/model/` | ✅ 已完成 | 100% | 纯 Go SQLite（`WAL` + `busy_timeout=5000`）及 PostgreSQL 支持；15 张核心表与幂等启动种子 | 多实例配置/缓存同步（Redis Pub/Sub）待后续批次 |
+| **异步审计与限流** | `internal/audit/`、`internal/limiter/` | ✅ 已完成 | 90% | `TraceID`、`AsyncWriter[T]`、`AuditService` 查询/回放/保留清理；`MemoryLimiter` 与 `RedisLimiter` | 审计日志防篡改哈希链待企业化批次补齐 |
+| **统一 MCP 网关** | `internal/gateway/`、`internal/server/ops_provider.go` | ✅ 已完成 | 90% | Streamable HTTP `/mcp` + SSE `/sse` `/message`；Token SHA-256 鉴权、Scope/Env 校验、熔断、Policy-as-Code（含 `RiskScope` 与 3 套开箱模板，prod 高危/写操作强制人批，只读排障可按策略放行）、`OutputSanitizer`、Upstream Proxy（Streamable HTTP） | 上游真实 SSE 传输、OAuth 2.0、身份透传及私网白名单 UI 归入 Batch 3 |
+| **节点执行器 Agent** | `internal/agent/`、`cmd/agent/main.go` | ✅ 已完成 | 100% | Bearer Token 鉴权 + 全部执行 handler + 命令路径参数校验；Git HTTPS Token 经 `GIT_ASKPASS` 注入（不进 argv/URL/日志） | 构建 Runner 容器沙箱归入 Batch 2.5 |
+| **IM 交互审批与 SSO** | `internal/im/`、`internal/sso/` | ✅ 已完成 | 100% | 飞书/企微双模式（内网 `ConsoleURL` 深链跳转 + 平台原生回调验签解密）、钉钉深链模式（原生回调经 T0.6 决策暂不接入）；`AsyncRunner` 异步恢复执行（`202 Accepted`）；OIDC/飞书/钉钉 SSO | — |
+| **Server 业务与 API** | `internal/server/api/`、`internal/server/service/`、`internal/auth/` | ✅ 已完成 | 100% | JWT + RBAC、全模块 REST API、Metrics/DORA 统计与 CSV 导出、Token 轮换宽限期；**Pipeline 异步任务化 + 幂等键 + 启动恢复 + Git 凭据托管**（v0.5.0 WP1） | 上游 `resources/prompts` 代理与参数级策略归入 v0.6 条件批次 |
+| **Web 控制台** | `web/src/` | ✅ 已完成 | 100% | 7 菜单极简架构（含开箱策略模板库、审批深链弹窗与 `executing` 自动轮询、ConsoleURL 与 IM 回调模式设置） | — |
 
 ### 1.2 当前基线与剩余非代码项
 
@@ -34,6 +34,7 @@
 2. **剩余非代码交付项**：
    - 演示视频录制（媒体交付物，需人工录制）。
    - 至少 3 个外部种子团队在测试/预发环境试用验证。
+3. **发布基线（2026-12-14）**：已打 tag `v0.4.1`（Phase 4 收尾）与 `v0.5.0`（流水线异步化 + 幂等 + Git 凭据），离线包 `dist/aegis-mcp-0.5.0-linux-{amd64,arm64}.tar.gz` 含 `SHA256SUMS`；变更记录见 [CHANGELOG.md](../../CHANGELOG.md)，升级步骤见 [UPGRADE_v0.4_to_v0.5.md](../deployment/UPGRADE_v0.4_to_v0.5.md)。
 
 ---
 
@@ -219,19 +220,34 @@ flowchart LR
 - [x] **轻量化效能与治理简报（`metrics_svc.go`）**：
   - AI 自治看板（总调用量、自治放行率、审批通过率、平均审批耗时、高危拦截 TopN）内嵌于 `Overview`；
   - 交付 DORA 简报（部署频率、变更失败率、平均恢复/回滚耗时，按人 vs AI 拆分，支持 CSV 导出）内嵌于 `Audit & Settings`。
-- [x] **高可用与多实例支持**：
-  - 在 `internal/database/` 启用 `gorm.io/driver/postgres` 支持外置 PostgreSQL；
-  - 在 `internal/limiter/` 实现 `RedisLimiter`（滑动窗口 + 日预算原子计数）。
+- [x] **轻量多实例存储兼容（单机默认推荐）**：
+  - 在 `internal/database/` 支持外置 PostgreSQL、`internal/limiter/` 支持 `RedisLimiter`（注：当前 `PolicyService` 缓存、上游注册表与本地锁仍为进程内状态，完整无状态多实例同步留待商业化阶段补齐）。
 - [x] **企业身份与交付体验**：
   - [x] SSO 登录集成（OIDC / 飞书 / 钉钉扫码登录）：新增 `internal/sso` 协议包（OIDC 发现 + RS256 ID Token / JWKS 校验、飞书、钉钉）、`SSOService`（签名 state、身份换取、自动建档/绑定、令牌签发）、`/api/auth/sso/*` 公共端点、登录页企业登录入口、`审计与设置 > SSO 单点登录` 配置页签；配套协议单测、服务单测与端到端集成测试。
   - [x] 离线一键部署打包脚本：新增 `deploy/`（`package.sh`、`install.sh`、`aegis.yaml`/`aegis-agent.yaml` 模板、`systemd/` 单元），`make package` / `make dist` 交叉编译 Linux amd64 + arm64 并产出带校验和的 tarball。
-  - [x] 开源发布材料：`Dockerfile`、`docker-compose.yml`、[docs/deployment/QUICKSTART.md]、[docs/deployment/AI_AGENT_INTEGRATION.md]（Cursor & Claude Code 接入）。
+  - [x] 开源发布材料：`LICENSE`（Apache-2.0）、`Dockerfile`、`docker-compose.yml`、[docs/design/openapi.yaml]、[docs/deployment/QUICKSTART.md]、[docs/deployment/AI_AGENT_INTEGRATION.md]。
   - [ ] 演示视频（媒体交付物，需人工录制，不属代码范畴）。
 
 #### Phase 3 验收标准
 - [x] 包含密码、JWT、连接串的命令/日志输出在返回给 AI 前被 100% 自动打码。
-- [x] 在 PostgreSQL + Redis 环境下双实例 `aegis-server` 稳定运行；
+- [x] PostgreSQL + Redis 驱动与并发种子锁集成测试通过（完整多实例运行时缓存同步归入后续企业化阶段）。
 - [ ] 至少 3 个外部团队在测试/预发环境跑通试用。
+
+### Phase 4：安全债清零、开箱策略与异步审批闭环（2026-12）
+
+> 详细拆解与验收状态见 [docs/tasks/phase-4-hardening-and-ux.md](../tasks/phase-4-hardening-and-ux.md)。
+- **Batch 1（已完成）**：IM/SSO 密钥加密落库与迁移、`execute_command` 路径参数校验、`RiskScope` + 开箱策略模板、`AsyncRunner` 异步审批与 IM 深链/原生回调、Apache-2.0 LICENSE / Tag Release / OpenAPI 3.0 契约。
+- **Batch 2（已完成，v0.5.0 WP1）**：Pipeline 异步任务化（`queued` 状态 + 独立 60 分钟执行器）、`idempotency_key` 唯一索引去重、启动中断恢复、同流水线 `busy` 互斥、Git HTTPS 凭据 KeyRing 加密 + `GIT_ASKPASS` 注入 + TLS fail-closed。
+- **Batch 2.5（规划中）**：构建 Runner 容器沙箱。
+- **Batch 3（规划中）**：上游真 SSE 传输、OAuth 2.0、调用者身份透传、私网白名单入 UI。
+
+### Phase 5：交付闭环异步化与上游治理（2026-12 起）
+
+> 详细 WBS、验收标准与执行状态见 [docs/tasks/phase-5-async-delivery-and-governance-plan.md](../tasks/phase-5-async-delivery-and-governance-plan.md)。
+- **WP0 v0.4.1 收尾（已完成）**：审计脱敏与审批参数加密、审批终态语义、XFF 可信代理、Release 校验和、钉钉原生回调降级决策（方案 B）、CI service 容器与覆盖率门禁。
+- **WP1 v0.5.0 异步交付 + Git 凭据（已完成）**：`pipeline_run`/`pipeline_rollback` 立即返回 `accepted` + `history_id`（实测 <1s），`pipeline_status` 轮询终态；同 key 重试零重复部署；同流水线并发触发返回 `busy`；重启后无幽灵任务；私有仓库 HTTPS Token 加密落库且无 TLS 时 fail-closed。
+- **WP2 IM 真实闭环（待真租户验收）**：身份绑定与三端真租户验收；钉钉话术已按方案 B 降级。
+- **WP3 上游治理 v0.6.0（条件启动）**：待至少 2 家种子客户明确需要内网 MCP 纳管后启动。
 
 ---
 

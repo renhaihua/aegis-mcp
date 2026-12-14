@@ -25,6 +25,15 @@ type HealthCheckRequest struct {
 	Keyword        string `json:"keyword"`
 	TimeoutSeconds int    `json:"timeout_seconds"`
 	Retries        int    `json:"retries"`
+	// SinceOffset restricts a log probe to bytes appended after that offset.
+	// Combined with SinceInode it makes the post-restart probe ignore entries
+	// written before the restart (otherwise an old "started" line satisfies the
+	// keyword check and a broken deploy still reports healthy).
+	SinceOffset *int64 `json:"since_offset,omitempty"`
+	SinceInode  uint64 `json:"since_inode,omitempty"`
+	// BaselineOnly asks the agent to report the current log offset/inode
+	// without scanning, so the caller can pin a baseline before restarting.
+	BaselineOnly bool `json:"baseline_only,omitempty"`
 }
 
 // HealthCheckResponse is the outcome of one probe.
@@ -33,6 +42,10 @@ type HealthCheckResponse struct {
 	Message    string `json:"message"`
 	Attempts   int    `json:"attempts"`
 	DurationMs int64  `json:"duration_ms"`
+	// LogOffset / LogInode describe the log file position observed by a log
+	// probe so callers can use it as the baseline for a later probe.
+	LogOffset int64  `json:"log_offset,omitempty"`
+	LogInode  uint64 `json:"log_inode,omitempty"`
 }
 
 // HealthCheckHandler executes HTTP/TCP/log-keyword probes on the node itself.
@@ -57,25 +70,29 @@ func (h *HealthCheckHandler) HandleHealthCheck(w http.ResponseWriter, r *http.Re
 		attempts = 1
 	}
 	var lastErr error
+	var probeInfo HealthCheckResponse
 	for i := 0; i < attempts; i++ {
-		if lastErr = h.probe(r.Context(), &req); lastErr == nil {
-			writeJSON(w, http.StatusOK, HealthCheckResponse{
-				OK: true, Message: "healthy", Attempts: i + 1,
-				DurationMs: time.Since(start).Milliseconds(),
-			})
+		probeInfo = HealthCheckResponse{}
+		if lastErr = h.probe(r.Context(), &req, &probeInfo); lastErr == nil {
+			probeInfo.OK = true
+			probeInfo.Message = "healthy"
+			probeInfo.Attempts = i + 1
+			probeInfo.DurationMs = time.Since(start).Milliseconds()
+			writeJSON(w, http.StatusOK, probeInfo)
 			return
 		}
 		if i < attempts-1 {
 			time.Sleep(time.Second)
 		}
 	}
-	writeJSON(w, http.StatusOK, HealthCheckResponse{
-		OK: false, Message: lastErr.Error(), Attempts: attempts,
-		DurationMs: time.Since(start).Milliseconds(),
-	})
+	probeInfo.OK = false
+	probeInfo.Message = lastErr.Error()
+	probeInfo.Attempts = attempts
+	probeInfo.DurationMs = time.Since(start).Milliseconds()
+	writeJSON(w, http.StatusOK, probeInfo)
 }
 
-func (h *HealthCheckHandler) probe(ctx context.Context, req *HealthCheckRequest) error {
+func (h *HealthCheckHandler) probe(ctx context.Context, req *HealthCheckRequest, out *HealthCheckResponse) error {
 	timeout := time.Duration(req.TimeoutSeconds) * time.Second
 	if timeout <= 0 {
 		timeout = 10 * time.Second
@@ -122,8 +139,23 @@ func (h *HealthCheckHandler) probe(ctx context.Context, req *HealthCheckRequest)
 		if err != nil {
 			return fmt.Errorf("stat log: %w", err)
 		}
+		out.LogOffset = stat.Size()
+		out.LogInode = fileInode(stat)
+		if req.BaselineOnly {
+			return nil
+		}
 		const tailBytes = 2 * 1024 * 1024
-		offset := stat.Size() - tailBytes
+		var offset int64
+		if req.SinceOffset != nil {
+			// Only scan bytes appended after the recorded baseline. A changed
+			// inode or a shrunken file means the log rotated, so scan from 0.
+			offset = *req.SinceOffset
+			if (req.SinceInode != 0 && out.LogInode != 0 && req.SinceInode != out.LogInode) || stat.Size() < offset {
+				offset = 0
+			}
+		} else {
+			offset = stat.Size() - tailBytes
+		}
 		if offset < 0 {
 			offset = 0
 		}
@@ -135,7 +167,7 @@ func (h *HealthCheckHandler) probe(ctx context.Context, req *HealthCheckRequest)
 		if _, err := f.Seek(offset, io.SeekStart); err != nil {
 			return fmt.Errorf("seek log: %w", err)
 		}
-		data, err := io.ReadAll(f)
+		data, err := io.ReadAll(io.LimitReader(f, tailBytes))
 		if err != nil {
 			return fmt.Errorf("read log: %w", err)
 		}

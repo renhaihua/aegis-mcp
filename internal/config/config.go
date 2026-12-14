@@ -3,6 +3,8 @@ package config
 import (
 	"fmt"
 	"os"
+	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -20,6 +22,30 @@ type ServerSection struct {
 	WebPort    int    `yaml:"web_port"`
 	MCPPort    int    `yaml:"mcp_port"`
 	AdminToken string `yaml:"admin_token"`
+	PublicURL  string `yaml:"public_url"`
+	// TrustedProxies lists IPs/CIDRs of reverse proxies allowed to set
+	// X-Forwarded-For / X-Real-IP. Clients behind unconfigured peers cannot
+	// forge these headers to evade MCP auth lockout or audit attribution.
+	// Empty (default) = never trust proxy headers (fail-closed).
+	TrustedProxies []string `yaml:"trusted_proxies"`
+	// AllowLocalBuild enables server-side local builds (BuildNodeID=0). It is
+	// disabled by default because local builds bypass Agent host guards.
+	AllowLocalBuild bool `yaml:"allow_local_build"`
+	// UpstreamDriftIntervalSec configures the background upstream tool pin
+	// drift inspection interval in seconds (nil = 300s default, <= 0 = disabled).
+	UpstreamDriftIntervalSec *int `yaml:"upstream_drift_interval_sec"`
+}
+
+// UpstreamDriftInterval returns the configured drift inspection interval.
+// Nil defaults to 5 minutes; non-positive values disable the background watcher.
+func (s ServerSection) UpstreamDriftInterval() time.Duration {
+	if s.UpstreamDriftIntervalSec == nil {
+		return 5 * time.Minute
+	}
+	if *s.UpstreamDriftIntervalSec <= 0 {
+		return 0
+	}
+	return time.Duration(*s.UpstreamDriftIntervalSec) * time.Second
 }
 
 type DatabaseSection struct {
@@ -50,6 +76,10 @@ type AgentConfig struct {
 type AgentSection struct {
 	Port  int    `yaml:"port"`
 	Token string `yaml:"token"`
+	// TLSCertFile/TLSKeyFile enable HTTPS for the Agent REST API. Both must be
+	// set together; serving plaintext in production is rejected at startup.
+	TLSCertFile string `yaml:"tls_cert_file"`
+	TLSKeyFile  string `yaml:"tls_key_file"`
 }
 
 type SecuritySection struct {
@@ -103,6 +133,12 @@ func LoadServerConfig(path string) (*ServerConfig, error) {
 	if cfg.Server.MCPPort <= 0 {
 		cfg.Server.MCPPort = 9090
 	}
+	if v := strings.TrimSpace(os.Getenv("AEGIS_PUBLIC_URL")); v != "" {
+		cfg.Server.PublicURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("AEGIS_TRUSTED_PROXIES")); v != "" {
+		cfg.Server.TrustedProxies = splitAndTrim(v)
+	}
 	if cfg.Database.Driver == "" {
 		cfg.Database.Driver = "sqlite"
 	}
@@ -113,6 +149,16 @@ func LoadServerConfig(path string) (*ServerConfig, error) {
 		cfg.Limiter.Driver = "memory"
 	}
 	return cfg, nil
+}
+
+func splitAndTrim(s string) []string {
+	out := make([]string, 0)
+	for _, part := range strings.Split(s, ",") {
+		if v := strings.TrimSpace(part); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 func LoadAgentConfig(path string) (*AgentConfig, error) {
@@ -135,6 +181,11 @@ func LoadAgentConfig(path string) (*AgentConfig, error) {
 	}
 	if cfg.Agent.Port <= 0 {
 		cfg.Agent.Port = 9100
+	}
+	// Environment override keeps secrets out of config files (Docker Compose /
+	// systemd EnvironmentFile). An explicitly exported AEGIS_AGENT_TOKEN wins.
+	if v := strings.TrimSpace(os.Getenv("AEGIS_AGENT_TOKEN")); v != "" {
+		cfg.Agent.Token = v
 	}
 	if cfg.Upload.MaxSizeMB <= 0 {
 		cfg.Upload.MaxSizeMB = 200

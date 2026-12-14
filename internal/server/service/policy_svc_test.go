@@ -32,7 +32,7 @@ func TestPolicyServiceCRUDAndBuiltinProtection(t *testing.T) {
 		t.Fatalf("expected 1 builtin policy, got %d err=%v", len(list), err)
 	}
 	builtin := list[0]
-	if !builtin.Builtin || builtin.Priority != BuiltinProdPriority || builtin.EnvPattern != "prod" {
+	if !builtin.Builtin || builtin.Priority != BuiltinProdPriority || builtin.EnvPattern != "prod" || builtin.RiskScope != "high_risk" {
 		t.Fatalf("unexpected builtin policy: %+v", builtin)
 	}
 
@@ -238,6 +238,30 @@ func TestPolicyEvaluationPrecedenceDimensionsAndDryRun(t *testing.T) {
 		t.Fatalf("expected require_approval outside time window, got %+v", res)
 	}
 
+	// Case D0: a dry-run deny must remain observable even when a real
+	// auto_approve rule wins; DryRunHit must not be swallowed.
+	if _, err := svc.Create(CreatePolicyRequest{
+		Name:            "dry-deny-staging",
+		Priority:        50,
+		ProviderPattern: "builtin_ops",
+		EnvPattern:      "staging",
+		ToolPattern:     "search_*",
+		Effect:          gateway.PolicyEffectDeny,
+		DryRun:          true,
+	}); err != nil {
+		t.Fatalf("create dry deny: %v", err)
+	}
+	res, err = svc.Evaluate(ctx, gateway.PolicyEvalRequest{
+		ActorType:   "agent",
+		Provider:    "builtin_ops",
+		Environment: "staging",
+		ToolName:    "search_logs",
+		EvalTime:    nighttime,
+	})
+	if err != nil || res.Decision != gateway.PolicyEffectAutoApprove || !res.DryRunHit || res.WouldHaveEffect != gateway.PolicyEffectDeny {
+		t.Fatalf("expected auto_approve with dry-run evidence, got %+v err=%v", res, err)
+	}
+
 	// Case D: Overnight window 22:00-06:00 matches at 23:30.
 	res, err = svc.Evaluate(ctx, gateway.PolicyEvalRequest{
 		ActorType:   "agent",
@@ -305,5 +329,98 @@ func TestPolicyEvaluationPrecedenceDimensionsAndDryRun(t *testing.T) {
 	})
 	if err == nil || res.Decision != gateway.PolicyEffectRequireApproval {
 		t.Fatalf("expected fail-safe require_approval on broken PolicyService, got %+v err=%v", res, err)
+	}
+}
+
+func TestPolicyRiskScopeAndTemplates(t *testing.T) {
+	db, err := database.Init(config.DatabaseSection{Driver: "sqlite", DSN: ":memory:"})
+	if err != nil {
+		t.Fatalf("init db: %v", err)
+	}
+	if _, err := Bootstrap(db, config.DefaultServerConfig()); err != nil {
+		t.Fatalf("bootstrap: %v", err)
+	}
+	svc := NewPolicyService(db)
+	ctx := context.Background()
+
+	// Seed default template once on first boot.
+	if err := svc.SeedDefaultTemplateIfFirstBoot(db); err != nil {
+		t.Fatalf("SeedDefaultTemplateIfFirstBoot: %v", err)
+	}
+	// Second run is idempotent.
+	if err := svc.SeedDefaultTemplateIfFirstBoot(db); err != nil {
+		t.Fatalf("SeedDefaultTemplateIfFirstBoot second run: %v", err)
+	}
+
+	readOnly := false
+	highRisk := true
+
+	// Prod read-only tool (search_logs) is auto-approved by standard template.
+	res, err := svc.Evaluate(ctx, gateway.PolicyEvalRequest{
+		ActorType:   "agent",
+		Provider:    "builtin_ops",
+		Environment: "prod",
+		ToolName:    "search_logs",
+		HighRisk:    &readOnly,
+	})
+	if err != nil || res.Decision != gateway.PolicyEffectAutoApprove {
+		t.Fatalf("expected prod read_only auto_approve, got %+v err=%v", res, err)
+	}
+
+	// Prod high-risk tool (pipeline_run / execute_command) MUST still require approval.
+	res, err = svc.Evaluate(ctx, gateway.PolicyEvalRequest{
+		ActorType:   "agent",
+		Provider:    "builtin_ops",
+		Environment: "prod",
+		ToolName:    "execute_command",
+		HighRisk:    &highRisk,
+	})
+	if err != nil || res.Decision != gateway.PolicyEffectRequireApproval || res.MatchedPolicy == nil || !res.MatchedPolicy.Builtin {
+		t.Fatalf("expected prod high_risk require_approval by builtin rule, got %+v err=%v", res, err)
+	}
+
+	// Omitted HighRisk (nil) defaults to high-risk (fail-closed) -> prod require_approval.
+	res, err = svc.Evaluate(ctx, gateway.PolicyEvalRequest{
+		ActorType:   "agent",
+		Provider:    "builtin_ops",
+		Environment: "prod",
+		ToolName:    "search_logs",
+	})
+	if err != nil || res.Decision != gateway.PolicyEffectRequireApproval {
+		t.Fatalf("expected nil HighRisk to fail-closed to require_approval on prod, got %+v err=%v", res, err)
+	}
+
+	// Dev pipeline_run is auto-approved for AI self-healing loop.
+	res, err = svc.Evaluate(ctx, gateway.PolicyEvalRequest{
+		ActorType:   "agent",
+		Provider:    "builtin_ops",
+		Environment: "test",
+		ToolName:    "pipeline_run",
+		HighRisk:    &highRisk,
+	})
+	if err != nil || res.Decision != gateway.PolicyEffectAutoApprove {
+		t.Fatalf("expected test pipeline_run auto_approve, got %+v err=%v", res, err)
+	}
+
+	// Switching to zero_trust_strict replaces non-builtin rules while keeping builtin rule intact.
+	items, deleted, err := svc.ApplyTemplate("zero_trust_strict", "replace_non_builtin")
+	if err != nil {
+		t.Fatalf("ApplyTemplate replace_non_builtin: %v", err)
+	}
+	if deleted < 1 {
+		t.Fatalf("expected replace_non_builtin to report deleted custom rules, got %d", deleted)
+	}
+	if len(items) != 2 {
+		t.Fatalf("expected 2 policies (1 builtin + 1 strict), got %d", len(items))
+	}
+	res, _ = svc.Evaluate(ctx, gateway.PolicyEvalRequest{
+		ActorType:   "agent",
+		Provider:    "builtin_ops",
+		Environment: "prod",
+		ToolName:    "search_logs",
+		HighRisk:    &readOnly,
+	})
+	if res.Decision != gateway.PolicyEffectRequireApproval {
+		t.Fatalf("expected prod read_only require_approval under zero_trust_strict, got %+v", res)
 	}
 }

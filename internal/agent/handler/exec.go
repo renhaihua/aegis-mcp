@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -73,7 +75,18 @@ func (h *ExecHandler) HandleExec(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(timeout)*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, "sh", "-c", req.Command)
+	// No shell is involved: the command is tokenized into argv and executed
+	// directly, eliminating `sh -c` as an RCE surface (AUD-02).
+	argv, err := security.ParseShellArgv(req.Command)
+	if err != nil {
+		writeError(w, http.StatusForbidden, "command rejected: %v", err)
+		return
+	}
+	if err := security.ValidateCommandPaths(argv, req.WorkDir, h.pathGuard); err != nil {
+		writeError(w, http.StatusForbidden, "command path validation failed: %v", err)
+		return
+	}
+	cmd := exec.Command(argv[0], argv[1:]...)
 	if req.WorkDir != "" {
 		cmd.Dir = req.WorkDir
 	}
@@ -82,7 +95,9 @@ func (h *ExecHandler) HandleExec(w http.ResponseWriter, r *http.Request) {
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
-	runErr := cmd.Run()
+	// RunWithTimeout kills the whole process group on timeout so forked
+	// children cannot keep the handler blocked past its deadline.
+	runErr := security.RunWithTimeout(ctx, cmd, time.Duration(timeout)*time.Second)
 
 	stdoutStr := strings.TrimSpace(stdout.String())
 	stderrStr := strings.TrimSpace(stderr.String())
@@ -101,7 +116,7 @@ func (h *ExecHandler) HandleExec(w http.ResponseWriter, r *http.Request) {
 
 	exitCode := 0
 	if runErr != nil {
-		if ctx.Err() == context.DeadlineExceeded {
+		if errors.Is(runErr, os.ErrDeadlineExceeded) || ctx.Err() == context.DeadlineExceeded {
 			result.WriteString(fmt.Sprintf("Command timed out after %ds", timeout))
 			exitCode = -1
 		} else {

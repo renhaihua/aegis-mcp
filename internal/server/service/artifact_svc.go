@@ -58,12 +58,13 @@ func (s *ArtifactService) Archive(pipelineID, historyID uint, commitSHA, filenam
 	}
 
 	ver := &model.ArtifactVersion{
-		PipelineID:  pipelineID,
-		HistoryID:   historyID,
-		CommitSHA:   commitSHA,
-		SHA256:      digest,
-		SizeBytes:   int64(len(data)),
-		ArchivePath: archivePath,
+		PipelineID:   pipelineID,
+		HistoryID:    historyID,
+		CommitSHA:    commitSHA,
+		SHA256:       digest,
+		SizeBytes:    int64(len(data)),
+		ArtifactName: base,
+		ArchivePath:  archivePath,
 	}
 	if err := s.db.Create(ver).Error; err != nil {
 		_ = os.Remove(archivePath)

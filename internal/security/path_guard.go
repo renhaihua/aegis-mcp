@@ -35,7 +35,10 @@ func (g *PathGuard) Validate(path string) error {
 	if err != nil {
 		return fmt.Errorf("invalid path %q: %w", path, err)
 	}
-	absPath = resolvePath(filepath.Clean(absPath))
+	absPath, err = resolvePathChecked(filepath.Clean(absPath))
+	if err != nil {
+		return fmt.Errorf("path %q cannot be resolved safely: %w", path, err)
+	}
 
 	for _, prefix := range g.allowedPrefixes {
 		if absPath == prefix || strings.HasPrefix(absPath, prefix+string(filepath.Separator)) {
@@ -44,6 +47,46 @@ func (g *PathGuard) Validate(path string) error {
 	}
 
 	return fmt.Errorf("path %q is outside allowed directories", path)
+}
+
+// resolvePathChecked is like resolvePath but fails closed when an existing
+// component is a dangling or otherwise unresolvable symlink. Writing through a
+// dangling link would otherwise escape the whitelist after validation.
+func resolvePathChecked(p string) (string, error) {
+	cur := filepath.Clean(p)
+	var tail []string
+	for {
+		info, err := os.Lstat(cur)
+		if err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				resolved, err := filepath.EvalSymlinks(cur)
+				if err != nil {
+					return "", fmt.Errorf("dangling or cyclic symlink %q: %w", cur, err)
+				}
+				cur = resolved
+			} else {
+				resolved, err := filepath.EvalSymlinks(cur)
+				if err != nil {
+					return "", fmt.Errorf("cannot resolve %q: %w", cur, err)
+				}
+				cur = resolved
+			}
+			break
+		}
+		if !os.IsNotExist(err) {
+			return "", fmt.Errorf("stat %q: %w", cur, err)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		tail = append([]string{filepath.Base(cur)}, tail...)
+		cur = parent
+	}
+	if len(tail) > 0 {
+		cur = filepath.Join(append([]string{cur}, tail...)...)
+	}
+	return filepath.Clean(cur), nil
 }
 
 // resolvePath resolves symbolic links in p as far as the path exists.

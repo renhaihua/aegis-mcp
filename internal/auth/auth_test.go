@@ -20,7 +20,7 @@ func TestPasswordHashAndCheck(t *testing.T) {
 
 func TestJWTGenerateAndParse(t *testing.T) {
 	cfg := DefaultJWTConfig("test-jwt-secret-key")
-	token, err := GenerateAccessToken(cfg, 7, "admin", 1, "admin", true)
+	token, err := GenerateAccessToken(cfg, 7, "admin", 1, "admin", true, 0)
 	if err != nil {
 		t.Fatalf("GenerateAccessToken failed: %v", err)
 	}
@@ -39,7 +39,7 @@ func TestJWTGenerateAndParse(t *testing.T) {
 
 	// Expired token fails
 	expiredCfg := JWTConfig{Secret: "s", AccessExpiry: -time.Minute, Issuer: "aegis-mcp"}
-	expTok, err := GenerateAccessToken(expiredCfg, 1, "admin", 1, "admin", false)
+	expTok, err := GenerateAccessToken(expiredCfg, 1, "admin", 1, "admin", false, 0)
 	if err != nil {
 		t.Fatalf("GenerateAccessToken failed: %v", err)
 	}

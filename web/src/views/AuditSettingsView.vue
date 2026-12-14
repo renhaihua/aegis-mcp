@@ -11,12 +11,22 @@
       <!-- Tab 1: 审计日志 -->
       <n-tab-pane name="audit" tab="全链路审计日志">
         <div class="space-y-4 pt-2">
-          <div class="flex flex-wrap items-center gap-2">
-            <n-input v-model:value="auditFilter.trace_id" size="small" placeholder="按 Trace ID 精确检索" style="width: 210px" clearable />
-            <n-input v-model:value="auditFilter.actor" size="small" placeholder="按发起方检索" style="width: 150px" clearable />
-            <n-select v-model:value="auditFilter.kind" size="small" :options="kindOptions" style="width: 140px" />
-            <n-select v-model:value="auditFilter.decision" size="small" :options="decisionOptions" style="width: 160px" />
-            <n-button size="small" type="primary" secondary @click="fetchAuditLogs">查询</n-button>
+          <div class="space-y-2">
+            <div class="flex flex-wrap items-center gap-2">
+              <n-input v-model:value="auditFilter.trace_id" size="small" placeholder="按 Trace ID 精确检索" style="width: 200px" clearable />
+              <n-input v-model:value="auditFilter.actor" size="small" placeholder="按发起方检索" style="width: 140px" clearable />
+              <n-input v-model:value="auditFilter.action" size="small" placeholder="动作关键字" style="width: 140px" clearable />
+              <n-input v-model:value="auditFilter.client_ip" size="small" placeholder="客户端 IP" style="width: 130px" clearable />
+              <n-select v-model:value="auditFilter.kind" size="small" :options="kindOptions" style="width: 130px" />
+              <n-select v-model:value="auditFilter.decision" size="small" :options="decisionOptions" style="width: 155px" />
+              <n-select v-model:value="auditFilter.status" size="small" :options="statusOptions" style="width: 120px" />
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <n-date-picker v-model:value="auditFrom" type="datetime" size="small" clearable placeholder="开始时间" style="width: 190px" />
+              <n-date-picker v-model:value="auditTo" type="datetime" size="small" clearable placeholder="结束时间" style="width: 190px" />
+              <n-button size="small" type="primary" secondary @click="applyAuditFilters">查询</n-button>
+              <n-button size="small" secondary :loading="exportingAudit" @click="exportAuditCSV">导出 CSV</n-button>
+            </div>
           </div>
 
           <div class="rounded-xl bg-slate-900/70 border border-slate-800 overflow-hidden">
@@ -58,6 +68,16 @@
               </table>
             </div>
           </div>
+          <div v-if="auditTotal > auditPageSize" class="flex items-center justify-between text-xs text-slate-400">
+            <span>共 {{ auditTotal }} 条 · 第 {{ auditPage }} / {{ Math.max(1, Math.ceil(auditTotal / auditPageSize)) }} 页</span>
+            <n-pagination
+              v-model:page="auditPage"
+              :page-size="auditPageSize"
+              :item-count="auditTotal"
+              size="small"
+              @update:page="fetchAuditLogs"
+            />
+          </div>
         </div>
       </n-tab-pane>
 
@@ -79,6 +99,23 @@
                 <label class="block text-xs text-slate-400 mb-1">审计日志保留天数</label>
                 <n-input-number v-model:value="settingsForm.audit_retention_days" :min="1" :max="3650" class="w-full" />
               </div>
+            </div>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label class="block text-xs text-slate-400 mb-1">平台时区（IANA，如 Asia/Shanghai）</label>
+                <n-input v-model:value="settingsForm.timezone" placeholder="Local" />
+              </div>
+              <div>
+                <label class="block text-xs text-slate-400 mb-1">控制台外部访问地址（Console URL，用于 IM 审批按钮跳转）</label>
+                <n-input v-model:value="settingsForm.console_url" placeholder="https://aegis.corp.internal 或 http://10.0.1.20:8080" />
+              </div>
+            </div>
+            <div class="flex items-center justify-between p-3 rounded-lg bg-slate-950 border border-slate-800">
+              <div>
+                <div class="text-xs text-slate-200">内置运维工具集 (builtin_ops)</div>
+                <div class="text-[11px] text-slate-500 mt-0.5">关闭后 MCP 端点不再暴露 14 个内置运维工具</div>
+              </div>
+              <n-switch v-model:value="settingsForm.builtin_ops_enabled" />
             </div>
           </div>
 
@@ -113,7 +150,14 @@
       <n-tab-pane name="im" tab="IM 审批、脱敏与效能">
         <div class="space-y-5 pt-2 max-w-4xl">
           <div v-if="settingsForm" class="p-5 rounded-xl bg-slate-900/70 border border-slate-800 space-y-4">
-            <div class="text-sm font-medium text-slate-200">交互式审批通道（钉钉 / 飞书 / 企业微信）</div>
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div class="text-sm font-medium text-slate-200">交互式审批通道（钉钉 / 飞书 / 企业微信）</div>
+                <div class="text-[11px] text-slate-400 mt-0.5">
+                  内网零暴露推荐「控制台深链跳转」模式（需在系统设置填写 Console URL）；飞书/企微具备回调入口时可切换为「平台原生回调」，钉钉当前仅支持深链/桥接模式。
+                </div>
+              </div>
+            </div>
             <div class="grid grid-cols-1 gap-3 text-xs">
               <div
                 v-for="ch in imChannels"
@@ -123,6 +167,12 @@
                 <div class="flex items-center justify-between gap-2">
                   <span class="font-medium text-slate-200">{{ ch.label }}</span>
                   <div class="flex items-center gap-2">
+                    <n-select
+                      v-model:value="settingsForm.im[ch.key].callback_mode"
+                      size="tiny"
+                      style="width: 170px"
+                      :options="callbackModeOptions(ch.key)"
+                    />
                     <n-button
                       size="tiny"
                       secondary
@@ -135,6 +185,9 @@
                     <n-switch size="small" v-model:value="settingsForm.im[ch.key].enabled" />
                   </div>
                 </div>
+                <div v-if="hasSecret[`im_${ch.key}_app_secret`] || hasSecret[`im_${ch.key}_verification_token`] || hasSecret[`im_${ch.key}_encrypt_key`]" class="text-[11px] text-emerald-400">
+                  已配置加密凭据（出于安全不回显，留空即保持不变）
+                </div>
                 <n-input
                   v-model:value="settingsForm.im[ch.key].webhook_url"
                   size="small"
@@ -144,14 +197,28 @@
                   <n-input
                     v-model:value="settingsForm.im[ch.key].app_key"
                     size="small"
-                    placeholder="AppKey（可选）"
+                    placeholder="AppKey / AppID（可选）"
                   />
                   <n-input
                     v-model:value="settingsForm.im[ch.key].app_secret"
                     size="small"
                     type="password"
                     show-password-on="click"
-                    placeholder="AppSecret / 回调验签密钥（留空保持不变）"
+                    placeholder="AppSecret / 机器人加签密钥（留空不变）"
+                  />
+                  <n-input
+                    v-model:value="settingsForm.im[ch.key].verification_token"
+                    size="small"
+                    type="password"
+                    show-password-on="click"
+                    placeholder="Verification Token（原生回调可选，留空不变）"
+                  />
+                  <n-input
+                    v-model:value="settingsForm.im[ch.key].encrypt_key"
+                    size="small"
+                    type="password"
+                    show-password-on="click"
+                    placeholder="Encrypt Key / EncodingAESKey（可选，留空不变）"
                   />
                 </div>
               </div>
@@ -263,6 +330,9 @@
                   v-model:value="settingsForm.sso[p.key].client_secret"
                   placeholder="••••••"
                 />
+                <div v-if="hasSecret[`sso_${p.key}_client_secret`]" class="text-[11px] text-emerald-400 mt-1">
+                  已配置 Client Secret（不回显，留空即保持不变）
+                </div>
               </div>
               <div v-if="p.key === 'oidc'">
                 <label class="block text-slate-400 mb-1">Issuer / Endpoint</label>
@@ -360,6 +430,10 @@
             <div><span class="text-slate-400">发起方：</span>{{ selectedLog.actor_name || '-' }}</div>
             <div><span class="text-slate-400">客户端 IP：</span>{{ selectedLog.client_ip || '-' }}</div>
           </div>
+          <div v-if="selectedLog.error_message">
+            <div class="text-rose-300 font-medium mb-1">Error Message</div>
+            <pre class="p-3 rounded-lg bg-slate-950 border border-rose-900/60 font-mono text-[11px] text-rose-200 overflow-x-auto whitespace-pre-wrap break-all">{{ selectedLog.error_message }}</pre>
+          </div>
           <div>
             <div class="text-slate-300 font-medium mb-1">Request JSON</div>
             <pre class="p-3 rounded-lg bg-slate-950 border border-slate-800 font-mono text-[11px] text-slate-300 overflow-x-auto whitespace-pre-wrap break-all">{{ prettyJSON(selectedLog.request_json) }}</pre>
@@ -412,8 +486,15 @@ const activeTab = ref('audit')
 // Audit state
 const auditLogs = ref<any[]>([])
 const loadingAudit = ref(false)
+const exportingAudit = ref(false)
 const selectedLog = ref<any | null>(null)
-const auditFilter = ref({ trace_id: '', actor: '', kind: '', decision: '' })
+const auditFilter = ref({ trace_id: '', actor: '', action: '', client_ip: '', kind: '', decision: '', status: '' })
+const auditFrom = ref<number | null>(null)
+const auditTo = ref<number | null>(null)
+const auditPage = ref(1)
+const auditPageSize = 50
+const auditTotal = ref(0)
+const hasSecret = ref<Record<string, boolean>>({})
 
 const kindOptions = [
   { label: '全部类型', value: '' },
@@ -421,6 +502,12 @@ const kindOptions = [
   { label: 'upstream_mcp', value: 'upstream_mcp' },
   { label: 'rest', value: 'rest' },
   { label: 'agent_call', value: 'agent_call' },
+]
+
+const statusOptions = [
+  { label: '全部状态', value: '' },
+  { label: 'success', value: 'success' },
+  { label: 'error', value: 'error' },
 ]
 
 const decisionOptions = [
@@ -431,6 +518,9 @@ const decisionOptions = [
   { label: 'approved_executed', value: 'approved_executed' },
   { label: 'denied', value: 'denied' },
   { label: 'rate_limited', value: 'rate_limited' },
+  { label: 'drifted', value: 'drifted' },
+  { label: 'pin_approved', value: 'pin_approved' },
+  { label: 'pin_rejected', value: 'pin_rejected' },
 ]
 
 // Settings state
@@ -447,6 +537,20 @@ const imChannels = [
   { key: 'dingtalk', label: '钉钉互动卡片 (DingTalk)', short: 'DingTalk' },
   { key: 'wecom', label: '企业微信模板卡片 (WeCom)', short: 'WeCom' },
 ]
+
+const imCallbackModeOptions = [
+  { label: '控制台深链跳转（推荐内网）', value: 'console_link' },
+  { label: '平台原生卡片回调', value: 'native_callback' },
+  { label: 'Aegis 签名桥接回调', value: 'aegis_bridge' },
+]
+
+function callbackModeOptions(chKey: string) {
+  // T0.6 决策（方案 B）：钉钉仅支持深链/桥接审批，平台原生卡片回调暂未开放。
+  if (chKey === 'dingtalk') {
+    return imCallbackModeOptions.filter((o) => o.value !== 'native_callback')
+  }
+  return imCallbackModeOptions
+}
 
 // RBAC state
 const users = ref<any[]>([])
@@ -501,16 +605,34 @@ function parsePerms(raw?: string): string[] {
   }
 }
 
+function buildAuditParams(): URLSearchParams {
+  const params = new URLSearchParams()
+  if (auditFilter.value.trace_id) params.set('trace_id', auditFilter.value.trace_id.trim())
+  if (auditFilter.value.actor) params.set('actor', auditFilter.value.actor.trim())
+  if (auditFilter.value.action) params.set('action', auditFilter.value.action.trim())
+  if (auditFilter.value.client_ip) params.set('client_ip', auditFilter.value.client_ip.trim())
+  if (auditFilter.value.kind) params.set('kind', auditFilter.value.kind)
+  if (auditFilter.value.decision) params.set('decision', auditFilter.value.decision)
+  if (auditFilter.value.status) params.set('status', auditFilter.value.status)
+  if (auditFrom.value) params.set('from', new Date(auditFrom.value).toISOString())
+  if (auditTo.value) params.set('to', new Date(auditTo.value).toISOString())
+  return params
+}
+
+function applyAuditFilters() {
+  auditPage.value = 1
+  fetchAuditLogs()
+}
+
 async function fetchAuditLogs() {
   loadingAudit.value = true
   try {
-    const params = new URLSearchParams()
-    if (auditFilter.value.trace_id) params.set('trace_id', auditFilter.value.trace_id.trim())
-    if (auditFilter.value.actor) params.set('actor', auditFilter.value.actor.trim())
-    if (auditFilter.value.kind) params.set('kind', auditFilter.value.kind)
-    if (auditFilter.value.decision) params.set('decision', auditFilter.value.decision)
-    const resp = await apiFetch<{ items: any[] }>(`/api/audit/logs?${params.toString()}`)
+    const params = buildAuditParams()
+    params.set('page', String(auditPage.value))
+    params.set('page_size', String(auditPageSize))
+    const resp = await apiFetch<{ items: any[]; total: number }>(`/api/audit/logs?${params.toString()}`)
     auditLogs.value = resp.items || []
+    auditTotal.value = resp.total || 0
   } catch (err: any) {
     message.error(err?.message || '加载审计日志失败')
   } finally {
@@ -518,10 +640,39 @@ async function fetchAuditLogs() {
   }
 }
 
+async function exportAuditCSV() {
+  exportingAudit.value = true
+  try {
+    const params = buildAuditParams()
+    const res = await fetch(`/api/audit/export.csv?${params.toString()}`, {
+      headers: { Authorization: `Bearer ${getToken()}` },
+    })
+    if (!res.ok) {
+      message.error(`导出失败 (HTTP ${res.status})`)
+      return
+    }
+    const blob = await res.blob()
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = 'aegis-audit.csv'
+    a.click()
+    URL.revokeObjectURL(url)
+  } catch (err: any) {
+    message.error(err?.message || '导出失败')
+  } finally {
+    exportingAudit.value = false
+  }
+}
+
 async function fetchSettings() {
   try {
-    const resp = await apiFetch<{ data: any }>('/api/settings')
+    const resp = await apiFetch<{ data: any; has_secret?: Record<string, boolean> }>('/api/settings')
     settingsForm.value = resp.data
+    hasSecret.value = resp.has_secret || {}
+    if (settingsForm.value.timezone === undefined) settingsForm.value.timezone = 'Local'
+    if (settingsForm.value.console_url === undefined) settingsForm.value.console_url = ''
+    if (settingsForm.value.builtin_ops_enabled === undefined) settingsForm.value.builtin_ops_enabled = true
     if (!settingsForm.value.sso) {
       settingsForm.value.sso = {}
     }
@@ -530,7 +681,14 @@ async function fetchSettings() {
     }
     for (const ch of imChannels) {
       if (!settingsForm.value.im[ch.key]) {
-        settingsForm.value.im[ch.key] = { enabled: false, webhook_url: '', app_key: '', app_secret: '' }
+        settingsForm.value.im[ch.key] = { enabled: false, webhook_url: '', app_key: '', app_secret: '', callback_mode: 'console_link', verification_token: '', encrypt_key: '' }
+      } else if (!settingsForm.value.im[ch.key].callback_mode) {
+        settingsForm.value.im[ch.key].callback_mode = 'console_link'
+      }
+      // T0.6 决策（方案 B）：钉钉暂未接入平台原生卡片回调，历史 native_callback
+      // 配置回退为控制台深链，避免展示无法生效的选项值。
+      if (ch.key === 'dingtalk' && settingsForm.value.im[ch.key].callback_mode === 'native_callback') {
+        settingsForm.value.im[ch.key].callback_mode = 'console_link'
       }
     }
     if (!Array.isArray(settingsForm.value.sanitizer_rules)) {
@@ -599,6 +757,7 @@ async function testIMPush(channel: string) {
         webhook_url: chCfg.webhook_url,
         app_key: chCfg.app_key,
         app_secret: chCfg.app_secret,
+        callback_mode: chCfg.callback_mode,
       }),
     })
     message.success(`${channel} 测试审批卡片推送成功`)

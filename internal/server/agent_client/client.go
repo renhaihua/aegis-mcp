@@ -3,6 +3,8 @@ package agent_client
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -10,11 +12,14 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"os"
+	"strings"
 	"sync"
 	"time"
 
 	"aegis-mcp/internal/audit"
 	"aegis-mcp/internal/model"
+	"aegis-mcp/internal/security"
 )
 
 // Client communicates with aegis-agent instances via HTTP REST API.
@@ -94,11 +99,39 @@ func emitCall(info CallInfo) {
 	}
 }
 
-// NewClient creates a new Agent HTTP client.
+// NewClient creates a new Agent HTTP client. TLS verification is always on;
+// AEGIS_AGENT_CA_FILE can add a private CA bundle for self-signed Agent certs.
+// Redirects are refused so the Bearer token can never be forwarded to another
+// host.
 func NewClient() *Client {
-	return &Client{
-		httpClient: &http.Client{
-			Timeout: 120 * time.Second,
+	return &Client{httpClient: newHTTPClient()}
+}
+
+func newHTTPClient() *http.Client {
+	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
+	if caFile := strings.TrimSpace(os.Getenv("AEGIS_AGENT_CA_FILE")); caFile != "" {
+		if pem, err := os.ReadFile(caFile); err != nil {
+			log.Printf("[agent-client] read AEGIS_AGENT_CA_FILE failed: %v", err)
+		} else {
+			pool, err := x509.SystemCertPool()
+			if err != nil || pool == nil {
+				pool = x509.NewCertPool()
+			}
+			if pool.AppendCertsFromPEM(pem) {
+				tlsCfg.RootCAs = pool
+			} else {
+				log.Printf("[agent-client] AEGIS_AGENT_CA_FILE contains no valid certificates")
+			}
+		}
+	}
+	return &http.Client{
+		Timeout: 120 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig:     tlsCfg,
+			TLSHandshakeTimeout: 10 * time.Second,
+		},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return fmt.Errorf("agent redirects are not allowed (from %s to %s)", via[0].URL.Host, req.URL.Host)
 		},
 	}
 }
@@ -159,6 +192,10 @@ type GitPullRequest struct {
 	Branch   string `json:"branch"`
 	Remote   string `json:"remote"`
 	Timeout  int    `json:"timeout"`
+	// AuthUsername/AuthPassword carry HTTPS credentials for private repos. The
+	// agent injects them through GIT_ASKPASS, never through argv or the URL.
+	AuthUsername string `json:"auth_username,omitempty"`
+	AuthPassword string `json:"auth_password,omitempty"`
 }
 
 // MvnBuildRequest is the request body for POST /api/mvn/build.
@@ -243,24 +280,31 @@ type HealthCheckRequest struct {
 	Keyword        string `json:"keyword"`
 	TimeoutSeconds int    `json:"timeout_seconds"`
 	Retries        int    `json:"retries"`
+	// SinceOffset / SinceInode limit a log probe to entries written after the
+	// recorded baseline; BaselineOnly asks for the current position only.
+	SinceOffset  *int64 `json:"since_offset,omitempty"`
+	SinceInode   uint64 `json:"since_inode,omitempty"`
+	BaselineOnly bool   `json:"baseline_only,omitempty"`
 }
 
 // HealthCheckResponse is the probe outcome.
 type HealthCheckResponse struct {
 	OK         bool   `json:"ok"`
 	Message    string `json:"message"`
+	LogOffset  int64  `json:"log_offset,omitempty"`
+	LogInode   uint64 `json:"log_inode,omitempty"`
 	Attempts   int    `json:"attempts"`
 	DurationMs int64  `json:"duration_ms"`
 }
 
 // TailErrorsRequest asks an agent to extract recent error/exception/panic context from a log file.
 type TailErrorsRequest struct {
-	Path          string   `json:"path"`
-	TailLines     int      `json:"tail_lines,omitempty"`
-	ContextLines  int      `json:"context_lines,omitempty"`
-	Patterns      []string `json:"patterns,omitempty"`
-	MaxSnippets   int      `json:"max_snippets,omitempty"`
-	SinceSeconds  int      `json:"since_seconds,omitempty"`
+	Path         string   `json:"path"`
+	TailLines    int      `json:"tail_lines,omitempty"`
+	ContextLines int      `json:"context_lines,omitempty"`
+	Patterns     []string `json:"patterns,omitempty"`
+	MaxSnippets  int      `json:"max_snippets,omitempty"`
+	SinceSeconds int      `json:"since_seconds,omitempty"`
 }
 
 // TailErrorsResponse is returned by POST /api/log/tail-errors.
@@ -323,7 +367,14 @@ func (c *Client) doRequest(ctx context.Context, node *model.Node, method, path s
 		return nil, 0, fmt.Errorf("build request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+node.Token)
+	// Node tokens are encrypted at rest (P0-5); decrypt just-in-time for the call.
+	authToken := node.Token
+	if kr, krErr := security.DefaultKeyRing(); krErr == nil {
+		if dec, decErr := kr.DecryptSecret(authToken); decErr == nil {
+			authToken = dec
+		}
+	}
+	req.Header.Set("Authorization", "Bearer "+authToken)
 	if traceID != "" {
 		req.Header.Set("X-Trace-ID", traceID)
 	}

@@ -45,6 +45,25 @@ func lockTarget(path string) func() {
 	return mu.Unlock
 }
 
+// ensureFileTarget fails closed when the upload target already exists as a
+// directory. os.Rename over a directory moves the whole tree aside (and
+// rotateBackups may then delete it), so a mis-configured deploy_path such as
+// "/opt/app" would silently destroy the application directory and replace it
+// with a single artifact file. Refuse instead of guessing.
+func ensureFileTarget(targetPath string) error {
+	info, err := os.Lstat(targetPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if info.IsDir() {
+		return fmt.Errorf("target_path %q is an existing directory; uploads write a single file, so specify the full destination file (for example %q) or use a trailing slash to place the artifact inside the directory", targetPath, filepath.Join(targetPath, "artifact.bin"))
+	}
+	return nil
+}
+
 // UploadHandler handles file upload operations (single + chunked).
 type UploadHandler struct {
 	pathGuard     *security.PathGuard
@@ -90,6 +109,10 @@ func (h *UploadHandler) HandleUpload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "path validation failed: %v", err)
 		return
 	}
+	if err := ensureFileTarget(req.TargetPath); err != nil {
+		writeError(w, http.StatusBadRequest, "%v", err)
+		return
+	}
 
 	// Size check before decoding.
 	b64Len := int64(len(req.ContentB64))
@@ -123,9 +146,10 @@ func (h *UploadHandler) HandleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var backupPath string
 	if backup {
 		if _, err := os.Stat(req.TargetPath); err == nil {
-			backupPath := req.TargetPath + ".bak." + time.Now().Format("20060102150405")
+			backupPath = req.TargetPath + ".bak." + time.Now().Format("20060102150405")
 			if err := os.Rename(req.TargetPath, backupPath); err != nil {
 				writeError(w, http.StatusInternalServerError, "backup existing file: %v", err)
 				return
@@ -135,7 +159,12 @@ func (h *UploadHandler) HandleUpload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if err := os.WriteFile(req.TargetPath, data, 0644); err != nil {
+	if err := writeFileAtomic(req.TargetPath, data, 0644); err != nil {
+		if backupPath != "" {
+			if rbErr := os.Rename(backupPath, req.TargetPath); rbErr != nil {
+				log.Printf("[upload] warning: restore backup %s: %v", backupPath, rbErr)
+			}
+		}
 		writeError(w, http.StatusInternalServerError, "write file: %v", err)
 		return
 	}
@@ -184,6 +213,10 @@ func (h *UploadHandler) HandleUploadChunk(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusForbidden, "path validation failed: %v", err)
 		return
 	}
+	if err := ensureFileTarget(req.TargetPath); err != nil {
+		writeError(w, http.StatusBadRequest, "%v", err)
+		return
+	}
 
 	data, err := base64.StdEncoding.DecodeString(req.ContentB64)
 	if err != nil {
@@ -208,7 +241,7 @@ func (h *UploadHandler) HandleUploadChunk(w http.ResponseWriter, r *http.Request
 		log.Printf("[upload/chunk] removed expired staging dir for %s", req.TargetPath)
 	}
 
-	wantMeta := fmt.Sprintf("%d\t%s", req.TotalChunks, req.SessionID)
+	wantMeta := strings.TrimSpace(fmt.Sprintf("%d\t%s", req.TotalChunks, req.SessionID))
 	if _, err := os.Stat(partsDir); err == nil {
 		meta, merr := os.ReadFile(metaPath)
 		if merr != nil || strings.TrimSpace(string(meta)) != wantMeta {
@@ -289,6 +322,10 @@ func (h *UploadHandler) HandleUploadAssemble(w http.ResponseWriter, r *http.Requ
 
 	if err := h.pathGuard.Validate(req.TargetPath); err != nil {
 		writeError(w, http.StatusForbidden, "path validation failed: %v", err)
+		return
+	}
+	if err := ensureFileTarget(req.TargetPath); err != nil {
+		writeError(w, http.StatusBadRequest, "%v", err)
 		return
 	}
 
@@ -386,6 +423,42 @@ func (h *UploadHandler) assemble(targetPath, partsDir string, totalChunks int, f
 		"md5":      actualMD5,
 		"message":  msg,
 	}, nil
+}
+
+// writeFileAtomic writes via a temp file in the same directory and renames it
+// into place, so a crash or ENOSPC never leaves a truncated target file.
+func writeFileAtomic(target string, data []byte, mode os.FileMode) error {
+	dir := filepath.Dir(target)
+	tmp, err := os.CreateTemp(dir, ".upload-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := func() {
+		tmp.Close()
+		os.Remove(tmpName)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, target); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	return nil
 }
 
 func rotateBackups(targetPath string, keep int) {

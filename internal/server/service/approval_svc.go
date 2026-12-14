@@ -9,18 +9,22 @@ import (
 	"strings"
 	"time"
 
+	"aegis-mcp/internal/audit"
 	"aegis-mcp/internal/gateway"
 	"aegis-mcp/internal/im"
 	"aegis-mcp/internal/model"
+	"aegis-mcp/internal/security"
 
 	"gorm.io/gorm"
 )
 
 var (
-	ErrApprovalNotFound    = errors.New("approval request not found")
-	ErrApprovalNotPending  = errors.New("approval request is no longer pending")
-	ErrApprovalExpired     = errors.New("approval request has expired")
-	ErrInvalidReviewAction = errors.New("decision must be 'approved' or 'rejected'")
+	ErrApprovalNotFound        = errors.New("approval request not found")
+	ErrApprovalNotPending      = errors.New("approval request is no longer pending")
+	ErrApprovalNotExecuting    = errors.New("approval request is no longer in executing state")
+	ErrApprovalExpired         = errors.New("approval request has expired")
+	ErrInvalidReviewAction     = errors.New("decision must be 'approved' or 'rejected'")
+	ErrApprovalPayloadTooLarge = errors.New("approval arguments exceed the maximum payload size")
 )
 
 // ApprovalListFilter filters approval requests for pagination.
@@ -47,6 +51,7 @@ type ApprovalService struct {
 	db          *gorm.DB
 	gw          *gateway.Gateway
 	settingsSvc *SettingsService
+	runner      *AsyncRunner
 	nowFunc     func() time.Time
 }
 
@@ -55,8 +60,62 @@ func NewApprovalService(db *gorm.DB, gw *gateway.Gateway, settingsSvc *SettingsS
 		db:          db,
 		gw:          gw,
 		settingsSvc: settingsSvc,
+		runner:      NewAsyncRunner(context.Background(), 16, 10*time.Minute),
 		nowFunc:     time.Now,
 	}
+}
+
+// SetAsyncRunner replaces the background runner (used to bind lifecycle to server shutdown ctx).
+func (s *ApprovalService) SetAsyncRunner(r *AsyncRunner) {
+	if r != nil {
+		s.runner = r
+	}
+}
+
+// WaitForPendingExecutions waits until all in-flight asynchronous approval executions finish.
+func (s *ApprovalService) WaitForPendingExecutions(ctx context.Context) error {
+	if s == nil || s.runner == nil {
+		return nil
+	}
+	return s.runner.Wait(ctx)
+}
+
+// buildApprovalArguments derives the two persisted representations of the
+// suspended call arguments: a redacted preview for ArgumentsJSON (UI/replay
+// only) and the KeyRing-encrypted full payload for ArgumentsCipher. Oversized
+// payloads are rejected so the approval store never keeps multi-MB blobs.
+func buildApprovalArguments(args map[string]any) (preview, cipher string, err error) {
+	raw, err := json.Marshal(args)
+	if err != nil {
+		return "", "", err
+	}
+	if len(raw) > gateway.MaxApprovalPayloadBytes {
+		return "", "", fmt.Errorf("%w: %d bytes > %d bytes", ErrApprovalPayloadTooLarge, len(raw), gateway.MaxApprovalPayloadBytes)
+	}
+	preview = audit.Redact(args)
+	kr, err := security.DefaultKeyRing()
+	if err != nil {
+		return "", "", err
+	}
+	cipher, err = kr.EncryptSecret(string(raw))
+	if err != nil {
+		return "", "", err
+	}
+	return preview, cipher, nil
+}
+
+// executionArgumentsJSON resolves the full arguments needed to resume a
+// suspended call: decrypt ArgumentsCipher when present, else fall back to
+// ArgumentsJSON unchanged (legacy rows stored the full payload there).
+func (s *ApprovalService) executionArgumentsJSON(row model.ApprovalRequest) (string, error) {
+	if strings.HasPrefix(row.ArgumentsCipher, security.EncryptedPrefix) {
+		kr, err := security.DefaultKeyRing()
+		if err != nil {
+			return "", err
+		}
+		return kr.DecryptSecret(row.ArgumentsCipher)
+	}
+	return row.ArgumentsJSON, nil
 }
 
 // CreatePending persists a new pending ApprovalRequest when Gateway intercepts a call.
@@ -68,7 +127,10 @@ func (s *ApprovalService) CreatePending(_ context.Context, in gateway.ApprovalCr
 		}
 	}
 	expiresAt := s.nowFunc().Add(time.Duration(ttlHours) * time.Hour)
-	argsBytes, _ := json.Marshal(in.Arguments)
+	preview, cipher, err := buildApprovalArguments(in.Arguments)
+	if err != nil {
+		return 0, err
+	}
 
 	actorType := strings.TrimSpace(in.ActorType)
 	if actorType == "" {
@@ -76,19 +138,20 @@ func (s *ApprovalService) CreatePending(_ context.Context, in gateway.ApprovalCr
 	}
 
 	row := model.ApprovalRequest{
-		TraceID:        in.TraceID,
-		ActorType:      actorType,
-		ActorID:        in.ActorID,
-		ActorName:      in.ActorName,
-		Provider:       in.Provider,
-		Environment:    in.Environment,
-		ToolName:       in.ToolName,
-		ArgumentsJSON:  string(argsBytes),
-		Status:         "pending",
-		DecisionSource: "policy",
-		PolicyID:       in.PolicyID,
-		PolicySnapshot: in.PolicySnapshot,
-		ExpiresAt:      &expiresAt,
+		TraceID:         in.TraceID,
+		ActorType:       actorType,
+		ActorID:         in.ActorID,
+		ActorName:       in.ActorName,
+		Provider:        in.Provider,
+		Environment:     in.Environment,
+		ToolName:        in.ToolName,
+		ArgumentsJSON:   preview,
+		ArgumentsCipher: cipher,
+		Status:          "pending",
+		DecisionSource:  "policy",
+		PolicyID:        in.PolicyID,
+		PolicySnapshot:  in.PolicySnapshot,
+		ExpiresAt:       &expiresAt,
 	}
 	if err := s.db.Create(&row).Error; err != nil {
 		return 0, err
@@ -99,37 +162,46 @@ func (s *ApprovalService) CreatePending(_ context.Context, in gateway.ApprovalCr
 
 // RecordAutoApproved writes an auto_approved record so all governed actions support one-screen replay.
 func (s *ApprovalService) RecordAutoApproved(_ context.Context, in gateway.ApprovalCreateInput, resultNote string) error {
-	argsBytes, _ := json.Marshal(in.Arguments)
+	preview, cipher, err := buildApprovalArguments(in.Arguments)
+	if err != nil {
+		return err
+	}
 	actorType := strings.TrimSpace(in.ActorType)
 	if actorType == "" {
 		actorType = "agent"
 	}
 	row := model.ApprovalRequest{
-		TraceID:        in.TraceID,
-		ActorType:      actorType,
-		ActorID:        in.ActorID,
-		ActorName:      in.ActorName,
-		Provider:       in.Provider,
-		Environment:    in.Environment,
-		ToolName:       in.ToolName,
-		ArgumentsJSON:  string(argsBytes),
-		Status:         "auto_approved",
-		DecisionSource: "policy",
-		PolicyID:       in.PolicyID,
-		PolicySnapshot: in.PolicySnapshot,
-		ResultNote:     resultNote,
+		TraceID:         in.TraceID,
+		ActorType:       actorType,
+		ActorID:         in.ActorID,
+		ActorName:       in.ActorName,
+		Provider:        in.Provider,
+		Environment:     in.Environment,
+		ToolName:        in.ToolName,
+		ArgumentsJSON:   preview,
+		ArgumentsCipher: cipher,
+		Status:          "auto_approved",
+		DecisionSource:  "policy",
+		PolicyID:        in.PolicyID,
+		PolicySnapshot:  in.PolicySnapshot,
+		ResultNote:      resultNote,
 	}
 	return s.db.Create(&row).Error
 }
 
 // GetStatus returns structured status info for the approval_status MCP tool.
-func (s *ApprovalService) GetStatus(_ context.Context, approvalID uint) (map[string]any, error) {
+// When actorID is non-zero it must match the Agent Token that created the
+// approval, closing the cross-token approval-status IDOR.
+func (s *ApprovalService) GetStatus(_ context.Context, approvalID uint, actorID uint) (map[string]any, error) {
 	var row model.ApprovalRequest
 	if err := s.db.First(&row, approvalID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrApprovalNotFound
 		}
 		return nil, err
+	}
+	if actorID > 0 && row.ActorID != actorID {
+		return nil, fmt.Errorf("approval %d belongs to a different token", approvalID)
 	}
 	// Auto-expire on read if past ExpiresAt.
 	if row.Status == "pending" && row.ExpiresAt != nil && s.nowFunc().After(*row.ExpiresAt) {
@@ -149,6 +221,20 @@ func (s *ApprovalService) GetStatus(_ context.Context, approvalID uint) (map[str
 		"expires_at":      row.ExpiresAt,
 		"updated_at":      row.UpdatedAt,
 	}, nil
+}
+
+// CanExecute verifies the approval was atomically transitioned to "executing"
+// by Review and is still in that state. Used by Gateway.ExecuteApproved as a
+// TOCTOU re-check before resuming a suspended tool call.
+func (s *ApprovalService) CanExecute(_ context.Context, approvalID uint) (bool, error) {
+	var row model.ApprovalRequest
+	if err := s.db.Select("status").First(&row, approvalID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return false, ErrApprovalNotFound
+		}
+		return false, err
+	}
+	return row.Status == "executing", nil
 }
 
 // List queries approvals with optional filters and pagination.
@@ -203,8 +289,10 @@ func (s *ApprovalService) Get(id uint) (*ApprovalView, error) {
 }
 
 // Review approves or rejects a pending approval request.
-// On approval, it resumes tool execution via Gateway.ExecuteApproved and persists the result to ResultNote.
-func (s *ApprovalService) Review(ctx context.Context, id uint, reviewerID uint, decision, note, source string) (*ApprovalView, error) {
+// On approval, it claims the request (pending -> executing), persists the
+// decision immediately, and dispatches Gateway.ExecuteApproved asynchronously so
+// long-running commands/pipelines never hit HTTP WriteTimeout.
+func (s *ApprovalService) Review(_ context.Context, id uint, reviewerID uint, decision, note, source string) (*ApprovalView, error) {
 	decision = strings.ToLower(strings.TrimSpace(decision))
 	if decision != "approved" && decision != "rejected" {
 		return nil, ErrInvalidReviewAction
@@ -229,28 +317,37 @@ func (s *ApprovalService) Review(ctx context.Context, id uint, reviewerID uint, 
 		return nil, ErrApprovalExpired
 	}
 
-	row.Status = decision
+	// Atomically claim the pending approval. Only one reviewer (or IM callback)
+	// can win the pending -> executing transition.
+	cas := s.db.Model(&model.ApprovalRequest{}).
+		Where("id = ? AND status = ?", id, "pending").
+		Update("status", "executing")
+	if cas.Error != nil {
+		return nil, cas.Error
+	}
+	if cas.RowsAffected == 0 {
+		return nil, ErrApprovalNotPending
+	}
+
 	row.ReviewedBy = reviewerID
 	row.ReviewNote = strings.TrimSpace(note)
 	row.DecisionSource = source
 
-	if decision == "approved" && s.gw != nil {
-		var args map[string]any
-		_ = json.Unmarshal([]byte(row.ArgumentsJSON), &args)
-		execRes := s.gw.ExecuteApproved(ctx, gateway.CallRequest{
-			TraceID:     row.TraceID,
-			ActorType:   row.ActorType,
-			ActorID:     row.ActorID,
-			ActorName:   row.ActorName,
-			Provider:    row.Provider,
-			Environment: row.Environment,
-			ToolName:    row.ToolName,
-			Arguments:   args,
-		})
-		resBytes, _ := json.Marshal(execRes)
-		row.ResultNote = string(resBytes)
+	if decision == "rejected" || s.gw == nil {
+		row.Status = decision
+		if err := s.db.Save(&row).Error; err != nil {
+			return nil, err
+		}
+		views := s.enrichViews([]model.ApprovalRequest{row})
+		reviewerName := views[0].ReviewerName
+		if reviewerName == "" {
+			reviewerName = fmt.Sprintf("user#%d", reviewerID)
+		}
+		s.notifyIMStatusAsync(row.ID, decision, reviewerName)
+		return &views[0], nil
 	}
 
+	row.Status = "executing"
 	if err := s.db.Save(&row).Error; err != nil {
 		return nil, err
 	}
@@ -259,7 +356,64 @@ func (s *ApprovalService) Review(ctx context.Context, id uint, reviewerID uint, 
 	if reviewerName == "" {
 		reviewerName = fmt.Sprintf("user#%d", reviewerID)
 	}
-	s.notifyIMStatusAsync(row.ID, decision, reviewerName)
+
+	// Resume arguments come from the encrypted payload; a decrypt failure must
+	// never fall back to the redacted preview silently.
+	argsJSON, argsErr := s.executionArgumentsJSON(row)
+	if argsErr != nil {
+		note := fmt.Sprintf(`{"code":"execution_failed","message":"approval arguments could not be decrypted: %v; re-run the tool call to create a new approval"}`, argsErr)
+		if err := s.db.Model(&model.ApprovalRequest{}).
+			Where("id = ? AND status = ?", row.ID, "executing").
+			Updates(map[string]any{
+				"status":      "execution_failed",
+				"result_note": note,
+			}).Error; err != nil {
+			log.Printf("[approval-exec] persist decrypt failure for approval #%d failed: %v", row.ID, err)
+		}
+		s.notifyIMStatusAsync(row.ID, "execution_failed", reviewerName)
+		return s.Get(row.ID)
+	}
+	var args map[string]any
+	_ = json.Unmarshal([]byte(argsJSON), &args)
+	callReq := gateway.CallRequest{
+		TraceID:     row.TraceID,
+		ApprovalID:  row.ID,
+		ActorType:   row.ActorType,
+		ActorID:     row.ActorID,
+		ActorName:   row.ActorName,
+		Provider:    row.Provider,
+		Environment: row.Environment,
+		ToolName:    row.ToolName,
+		Arguments:   args,
+	}
+	// For agent approvals ActorID is the AgentToken ID; carry it so
+	// Gateway.ExecuteApproved can re-verify the credential before execution.
+	if strings.EqualFold(row.ActorType, "agent") {
+		callReq.TokenID = row.ActorID
+	}
+	approvalID := row.ID
+	runner := s.runner
+	if runner == nil {
+		runner = NewAsyncRunner(context.Background(), 16, 10*time.Minute)
+	}
+	runner.Submit(fmt.Sprintf("approval-%d", approvalID), func(execCtx context.Context) {
+		execRes := s.gw.ExecuteApproved(execCtx, callReq)
+		resBytes, _ := json.Marshal(execRes)
+		finalStatus := "approved"
+		if execRes.Code == "error" || execRes.Code == "denied" {
+			finalStatus = "execution_failed"
+		}
+		if err := s.db.Model(&model.ApprovalRequest{}).
+			Where("id = ? AND status = ?", approvalID, "executing").
+			Updates(map[string]any{
+				"status":      finalStatus,
+				"result_note": string(resBytes),
+			}).Error; err != nil {
+			log.Printf("[approval-exec] persist final status for approval #%d failed: %v", approvalID, err)
+		}
+		s.notifyIMStatusAsync(approvalID, finalStatus, reviewerName)
+	})
+
 	return &views[0], nil
 }
 
@@ -272,9 +426,28 @@ func (s *ApprovalService) ExpireStale() (int64, error) {
 	return res.RowsAffected, res.Error
 }
 
-// StartExpiryWorker runs ExpireStale every minute until ctx is cancelled.
+// RecoverInterrupted marks approvals stuck in "executing" (e.g. server crash
+// after CAS but before final status write) as execution_failed so they cannot
+// be re-executed by a later approval_status poll or IM callback.
+func (s *ApprovalService) RecoverInterrupted(olderThan time.Duration) (int64, error) {
+	if olderThan <= 0 {
+		olderThan = 10 * time.Minute
+	}
+	cutoff := s.nowFunc().Add(-olderThan)
+	res := s.db.Model(&model.ApprovalRequest{}).
+		Where("status = ? AND updated_at < ?", "executing", cutoff).
+		Updates(map[string]any{
+			"status":      "execution_failed",
+			"result_note": `{"code":"execution_failed","message":"server interrupted execution; manual review required"}`,
+		})
+	return res.RowsAffected, res.Error
+}
+
+// StartExpiryWorker runs ExpireStale and RecoverInterrupted every minute until
+// ctx is cancelled. It also performs one recovery pass at startup.
 func (s *ApprovalService) StartExpiryWorker(ctx context.Context) {
 	go func() {
+		_, _ = s.RecoverInterrupted(1 * time.Second)
 		ticker := time.NewTicker(1 * time.Minute)
 		defer ticker.Stop()
 		for {
@@ -283,6 +456,7 @@ func (s *ApprovalService) StartExpiryWorker(ctx context.Context) {
 				return
 			case <-ticker.C:
 				_, _ = s.ExpireStale()
+				_, _ = s.RecoverInterrupted(10 * time.Minute)
 			}
 		}
 	}()
@@ -325,33 +499,46 @@ func (s *ApprovalService) enrichViews(rows []model.ApprovalRequest) []ApprovalVi
 }
 
 func (s *ApprovalService) activeIMAdapters() []im.Adapter {
-	if s.settingsSvc == nil {
+	return activeIMAdaptersForSettings(s.settingsSvc)
+}
+
+func activeIMAdaptersForSettings(settingsSvc *SettingsService) []im.Adapter {
+	if settingsSvc == nil {
 		return nil
 	}
-	cfg, err := s.settingsSvc.Load()
+	cfg, err := settingsSvc.Load()
 	if err != nil {
 		return nil
 	}
 	var adapters []im.Adapter
 	if cfg.IM.Feishu.Enabled && strings.TrimSpace(cfg.IM.Feishu.WebhookURL) != "" {
 		adapters = append(adapters, im.NewFeishuAdapter(im.ChannelConfig{
-			WebhookURL: cfg.IM.Feishu.WebhookURL,
-			AppKey:     cfg.IM.Feishu.AppKey,
-			AppSecret:  cfg.IM.Feishu.AppSecret,
+			WebhookURL:        cfg.IM.Feishu.WebhookURL,
+			AppKey:            cfg.IM.Feishu.AppKey,
+			AppSecret:         cfg.IM.Feishu.AppSecret,
+			CallbackMode:      cfg.IM.Feishu.CallbackMode,
+			VerificationToken: cfg.IM.Feishu.VerificationToken,
+			EncryptKey:        cfg.IM.Feishu.EncryptKey,
 		}))
 	}
 	if cfg.IM.DingTalk.Enabled && strings.TrimSpace(cfg.IM.DingTalk.WebhookURL) != "" {
 		adapters = append(adapters, im.NewDingTalkAdapter(im.ChannelConfig{
-			WebhookURL: cfg.IM.DingTalk.WebhookURL,
-			AppKey:     cfg.IM.DingTalk.AppKey,
-			AppSecret:  cfg.IM.DingTalk.AppSecret,
+			WebhookURL:        cfg.IM.DingTalk.WebhookURL,
+			AppKey:            cfg.IM.DingTalk.AppKey,
+			AppSecret:         cfg.IM.DingTalk.AppSecret,
+			CallbackMode:      cfg.IM.DingTalk.CallbackMode,
+			VerificationToken: cfg.IM.DingTalk.VerificationToken,
+			EncryptKey:        cfg.IM.DingTalk.EncryptKey,
 		}))
 	}
 	if cfg.IM.WeCom.Enabled && strings.TrimSpace(cfg.IM.WeCom.WebhookURL) != "" {
 		adapters = append(adapters, im.NewWeComAdapter(im.ChannelConfig{
-			WebhookURL: cfg.IM.WeCom.WebhookURL,
-			AppKey:     cfg.IM.WeCom.AppKey,
-			AppSecret:  cfg.IM.WeCom.AppSecret,
+			WebhookURL:        cfg.IM.WeCom.WebhookURL,
+			AppKey:            cfg.IM.WeCom.AppKey,
+			AppSecret:         cfg.IM.WeCom.AppSecret,
+			CallbackMode:      cfg.IM.WeCom.CallbackMode,
+			VerificationToken: cfg.IM.WeCom.VerificationToken,
+			EncryptKey:        cfg.IM.WeCom.EncryptKey,
 		}))
 	}
 	return adapters
@@ -366,6 +553,14 @@ func (s *ApprovalService) notifyIMPendingAsync(row model.ApprovalRequest, reason
 	if len(summary) > 240 {
 		summary = summary[:240] + "..."
 	}
+	consoleURL := ""
+	if s.settingsSvc != nil {
+		if cfg, err := s.settingsSvc.Load(); err == nil {
+			consoleURL = s.settingsSvc.ResolveConsoleURL(cfg)
+		} else {
+			consoleURL = s.settingsSvc.ResolveConsoleURL(nil)
+		}
+	}
 	card := im.ApprovalCard{
 		ApprovalID:  row.ID,
 		TraceID:     row.TraceID,
@@ -375,18 +570,43 @@ func (s *ApprovalService) notifyIMPendingAsync(row model.ApprovalRequest, reason
 		ToolName:    row.ToolName,
 		Summary:     summary,
 		RiskNotice:  reason,
-		ConsoleURL:  "http://127.0.0.1:8080",
+		ConsoleURL:  consoleURL,
 	}
 	for _, ad := range adapters {
 		adapter := ad
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			if _, err := adapter.SendApprovalCard(ctx, card); err != nil {
+			msgID, err := adapter.SendApprovalCard(ctx, card)
+			if err != nil {
 				log.Printf("[approval-im] send %s card for approval #%d failed: %v", adapter.ChannelName(), row.ID, err)
+				return
 			}
+			s.recordIMMessage(row.ID, adapter.ChannelName(), msgID)
 		}()
 	}
+}
+
+// recordIMMessage persists the platform message id per channel so the original
+// card can be updated when the approval is resolved.
+func (s *ApprovalService) recordIMMessage(approvalID uint, channel, msgID string) {
+	if strings.TrimSpace(msgID) == "" {
+		return
+	}
+	var row model.ApprovalRequest
+	if err := s.db.Select("id", "im_message_id").First(&row, approvalID).Error; err != nil {
+		return
+	}
+	ids := map[string]string{}
+	if strings.TrimSpace(row.IMMessageID) != "" {
+		_ = json.Unmarshal([]byte(row.IMMessageID), &ids)
+	}
+	ids[channel] = msgID
+	raw, err := json.Marshal(ids)
+	if err != nil {
+		return
+	}
+	_ = s.db.Model(&model.ApprovalRequest{}).Where("id = ?", approvalID).Update("im_message_id", string(raw)).Error
 }
 
 func (s *ApprovalService) notifyIMStatusAsync(approvalID uint, status, reviewer string) {
@@ -394,12 +614,18 @@ func (s *ApprovalService) notifyIMStatusAsync(approvalID uint, status, reviewer 
 	if len(adapters) == 0 {
 		return
 	}
+	ids := map[string]string{}
+	var row model.ApprovalRequest
+	if err := s.db.Select("id", "im_message_id").First(&row, approvalID).Error; err == nil && strings.TrimSpace(row.IMMessageID) != "" {
+		_ = json.Unmarshal([]byte(row.IMMessageID), &ids)
+	}
 	for _, ad := range adapters {
 		adapter := ad
+		msgID := ids[adapter.ChannelName()]
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			if err := adapter.UpdateApprovalStatus(ctx, fmt.Sprintf("%d", approvalID), status, reviewer); err != nil {
+			if err := adapter.UpdateApprovalStatus(ctx, msgID, status, reviewer); err != nil {
 				log.Printf("[approval-im] update %s status for approval #%d failed: %v", adapter.ChannelName(), approvalID, err)
 			}
 		}()

@@ -22,6 +22,11 @@ Environment=GIN_MODE=release
 Environment=TZ=Asia/Shanghai
 Environment=HOME=/var/lib/aegis
 
+# 外部主密钥（AEGIS_MASTER_KEY）。由 deploy/install.sh 首次安装时生成并写入，
+# 用于加密数据库中的 JWT Secret / 节点 Token / 上游凭据。
+# 丢失该文件将导致已加密数据无法解密，请务必备份。
+EnvironmentFile=-/etc/aegis/aegis.env
+
 # 监听端口由 /etc/aegis/aegis.yaml 的 server.web_port / server.mcp_port 控制
 ExecStart=/opt/aegis/aegis-server -config /etc/aegis/aegis.yaml
 

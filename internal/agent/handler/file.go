@@ -3,6 +3,7 @@ package handler
 import (
 	"encoding/base64"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -112,10 +113,40 @@ func (h *FileHandler) HandleFile(w http.ResponseWriter, r *http.Request) {
 
 	log.Printf("[file] reading %s (maxLines=%d, encoding=%s)", filePath, maxLines, encoding)
 
-	data, err := os.ReadFile(filePath)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "read file: %v", err)
+	const maxReadBytes = 16 * 1024 * 1024
+	if fileInfo.Size() > maxReadBytes && encoding == "base64" {
+		writeError(w, http.StatusRequestEntityTooLarge,
+			"file is %d bytes; base64 reads are limited to %d bytes", fileInfo.Size(), maxReadBytes)
 		return
+	}
+
+	var data []byte
+	truncated := false
+	if fileInfo.Size() > maxReadBytes {
+		// Text reads return the tail so large logs remain inspectable without
+		// loading the whole file into memory.
+		f, err := os.Open(filePath)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "open file: %v", err)
+			return
+		}
+		defer f.Close()
+		if _, err := f.Seek(fileInfo.Size()-maxReadBytes, io.SeekStart); err != nil {
+			writeError(w, http.StatusInternalServerError, "seek file: %v", err)
+			return
+		}
+		data, err = io.ReadAll(io.LimitReader(f, maxReadBytes))
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "read file: %v", err)
+			return
+		}
+		truncated = true
+	} else {
+		data, err = os.ReadFile(filePath)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "read file: %v", err)
+			return
+		}
 	}
 
 	if encoding == "base64" {
@@ -140,6 +171,7 @@ func (h *FileHandler) HandleFile(w http.ResponseWriter, r *http.Request) {
 		"size":        fileInfo.Size(),
 		"total_lines": totalLines,
 		"showing":     len(lines),
+		"truncated":   truncated,
 		"content":     strings.Join(lines, "\n"),
 		"encoding":    "text",
 	})

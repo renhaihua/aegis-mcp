@@ -36,6 +36,9 @@ func TestSSOLoginFlowE2E(t *testing.T) {
 	}
 	kid := "sso-key-1"
 	issuer := "https://idp.test"
+	// idpNonce is the browser-binding value embedded in the signed state; the
+	// fake IdP echoes it as the ID-token nonce.
+	var idpNonce string
 
 	b64 := func(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
 	signID := func(claims map[string]any) string {
@@ -71,6 +74,7 @@ func TestSSOLoginFlowE2E(t *testing.T) {
 					"sub": "emp-77", "email": "sso@corp.com", "name": "SSO 用户",
 					"preferred_username": "sso.user", "iss": issuer,
 					"exp": time.Now().Add(time.Hour).Unix(),
+					"aud": []string{"aegis-client"}, "nonce": idpNonce,
 				}),
 			})
 		default:
@@ -154,20 +158,67 @@ func TestSSOLoginFlowE2E(t *testing.T) {
 	if state == "" {
 		t.Fatal("missing state in authorize url")
 	}
+	if parts := strings.Split(state, "."); len(parts) == 2 {
+		if payload, err := base64.RawURLEncoding.DecodeString(parts[0]); err == nil {
+			fields := strings.Split(string(payload), ".")
+			if len(fields) == 5 {
+				idpNonce = fields[3]
+			}
+		}
+	}
+	if idpNonce == "" {
+		t.Fatal("could not extract nonce binding from state")
+	}
 
-	// 5. Callback issues tokens and redirects to the SPA landing route
-	cbRec := get("/api/auth/sso/oidc/callback?code=good-code&state="+url.QueryEscape(state), "")
+	// 5. Callback is bound to the browser cookie and never puts tokens in the URL
+	var bindingCookie *http.Cookie
+	for _, ck := range authRec.Result().Cookies() {
+		if ck.Name == "aegis_sso_state" {
+			bindingCookie = ck
+		}
+	}
+	if bindingCookie == nil {
+		t.Fatal("authorize did not set the SSO binding cookie")
+	}
+	cbReq := httptest.NewRequest(http.MethodGet, "/api/auth/sso/oidc/callback?code=good-code&state="+url.QueryEscape(state), nil)
+	cbReq.AddCookie(bindingCookie)
+	cbRec := httptest.NewRecorder()
+	router.ServeHTTP(cbRec, cbReq)
 	if cbRec.Code != http.StatusFound {
 		t.Fatalf("expected 302 callback, got %d %s", cbRec.Code, cbRec.Body.String())
 	}
 	cbLoc, _ := url.Parse(cbRec.Header().Get("Location"))
-	if !strings.HasPrefix(cbLoc.Path, "/sso/callback") {
-		t.Fatalf("expected SPA sso landing redirect, got %s", cbLoc.String())
+	if !strings.HasPrefix(cbLoc.Path, "/sso/callback") || cbLoc.RawQuery != "" {
+		t.Fatalf("expected clean SPA sso landing redirect, got %s", cbLoc.String())
 	}
-	accessToken := cbLoc.Query().Get("access_token")
-	refreshToken := cbLoc.Query().Get("refresh_token")
+
+	// 5b. Tokens are handed off through HttpOnly cookies and fetched once.
+	var handoffCookies []*http.Cookie
+	for _, ck := range cbRec.Result().Cookies() {
+		if ck.Name == "aegis_sso_access" || ck.Name == "aegis_sso_refresh" {
+			handoffCookies = append(handoffCookies, ck)
+		}
+	}
+	if len(handoffCookies) != 2 {
+		t.Fatalf("expected token handoff cookies, got %+v", cbRec.Result().Cookies())
+	}
+	tokReq := httptest.NewRequest(http.MethodGet, "/api/auth/sso/token", nil)
+	for _, ck := range handoffCookies {
+		tokReq.AddCookie(ck)
+	}
+	tokRec := httptest.NewRecorder()
+	router.ServeHTTP(tokRec, tokReq)
+	if tokRec.Code != http.StatusOK {
+		t.Fatalf("token handoff failed: %d %s", tokRec.Code, tokRec.Body.String())
+	}
+	var handoff struct {
+		AccessToken  string `json:"access_token"`
+		RefreshToken string `json:"refresh_token"`
+	}
+	_ = json.Unmarshal(tokRec.Body.Bytes(), &handoff)
+	accessToken, refreshToken := handoff.AccessToken, handoff.RefreshToken
 	if accessToken == "" || refreshToken == "" {
-		t.Fatalf("missing tokens in callback redirect: %s", cbLoc.String())
+		t.Fatalf("missing tokens in handoff response: %s", tokRec.Body.String())
 	}
 
 	// 6. Issued token authenticates against protected endpoint
@@ -194,10 +245,55 @@ func TestSSOLoginFlowE2E(t *testing.T) {
 		t.Fatalf("expected login error redirect, got %s", badLoc.String())
 	}
 
-	// 8. Re-login with the same SSO subject links to the same user
-	cb2Rec := get("/api/auth/sso/oidc/callback?code=good-code&state="+url.QueryEscape(state), "")
-	cb2Loc, _ := url.Parse(cb2Rec.Header().Get("Location"))
-	accessToken2 := cb2Loc.Query().Get("access_token")
+	// 8. Replaying the same state is rejected (one-time use)
+	replayReq := httptest.NewRequest(http.MethodGet, "/api/auth/sso/oidc/callback?code=good-code&state="+url.QueryEscape(state), nil)
+	replayReq.AddCookie(bindingCookie)
+	replayRec := httptest.NewRecorder()
+	router.ServeHTTP(replayRec, replayReq)
+	replayLoc, _ := url.Parse(replayRec.Header().Get("Location"))
+	if !strings.HasPrefix(replayLoc.Path, "/login") {
+		t.Fatalf("expected replayed state to be rejected, got %s", replayLoc.String())
+	}
+
+	// 9. A fresh login with the same SSO subject links to the same user
+	auth2Rec := get("/api/auth/sso/oidc/authorize", "")
+	var binding2 *http.Cookie
+	for _, ck := range auth2Rec.Result().Cookies() {
+		if ck.Name == "aegis_sso_state" {
+			binding2 = ck
+		}
+	}
+	auth2URL, _ := url.Parse(auth2Rec.Header().Get("Location"))
+	state2 := auth2URL.Query().Get("state")
+	if parts := strings.Split(state2, "."); len(parts) == 2 {
+		if payload, err := base64.RawURLEncoding.DecodeString(parts[0]); err == nil {
+			fields := strings.Split(string(payload), ".")
+			if len(fields) == 5 {
+				idpNonce = fields[3]
+			}
+		}
+	}
+	cb2Req := httptest.NewRequest(http.MethodGet, "/api/auth/sso/oidc/callback?code=good-code&state="+url.QueryEscape(state2), nil)
+	cb2Req.AddCookie(binding2)
+	cb2Rec := httptest.NewRecorder()
+	router.ServeHTTP(cb2Rec, cb2Req)
+	var handoff2 []*http.Cookie
+	for _, ck := range cb2Rec.Result().Cookies() {
+		if ck.Name == "aegis_sso_access" || ck.Name == "aegis_sso_refresh" {
+			handoff2 = append(handoff2, ck)
+		}
+	}
+	tok2Req := httptest.NewRequest(http.MethodGet, "/api/auth/sso/token", nil)
+	for _, ck := range handoff2 {
+		tok2Req.AddCookie(ck)
+	}
+	tok2Rec := httptest.NewRecorder()
+	router.ServeHTTP(tok2Rec, tok2Req)
+	var handoff2Body struct {
+		AccessToken string `json:"access_token"`
+	}
+	_ = json.Unmarshal(tok2Rec.Body.Bytes(), &handoff2Body)
+	accessToken2 := handoff2Body.AccessToken
 	me2Rec := get("/api/auth/me", accessToken2)
 	var me2 struct {
 		ID       uint   `json:"id"`

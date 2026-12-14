@@ -10,6 +10,7 @@ import (
 	"aegis-mcp/internal/config"
 	"aegis-mcp/internal/database"
 	"aegis-mcp/internal/gateway"
+	"aegis-mcp/internal/gateway/gatewaytest"
 	"aegis-mcp/internal/limiter"
 	"aegis-mcp/internal/model"
 )
@@ -36,7 +37,19 @@ func TestApprovalLifecycleExecutionRecoveryAndExpiry(t *testing.T) {
 	approvalSvc := NewApprovalService(db, gw, settingsSvc)
 	auditSvc := NewAuditService(db, settingsSvc)
 	gw.SetApprovalHook(approvalSvc)
-	gw.RegisterProvider(gateway.NewBuiltinOpsProvider())
+	tokenSvc := NewTokenService(db, limiter.NewMemoryLimiter())
+	if err := db.Create(&model.AgentToken{
+		Name:            "cursor-dev",
+		TokenHash:       "approval-audit-hash",
+		TokenPrefix:     "aegis_test",
+		ScopesJSON:      `["builtin_ops:*"]`,
+		AllowedEnvsJSON: `["prod"]`,
+		Enabled:         true,
+	}).Error; err != nil {
+		t.Fatalf("seed agent token: %v", err)
+	}
+	gw.SetTokenLookup(tokenSvc)
+	gw.RegisterProvider(gatewaytest.NewBuiltinOpsStub())
 
 	// 1. Trigger a prod call -> suspended with approval_id
 	res := gw.Invoke(context.Background(), gateway.CallRequest{
@@ -55,18 +68,25 @@ func TestApprovalLifecycleExecutionRecoveryAndExpiry(t *testing.T) {
 	}
 
 	// 2. Check status via GetStatus -> pending
-	st, err := approvalSvc.GetStatus(context.Background(), res.ApprovalID)
+	st, err := approvalSvc.GetStatus(context.Background(), res.ApprovalID, 0)
 	if err != nil || st["status"] != "pending" {
 		t.Fatalf("expected pending status, got %+v err=%v", st, err)
 	}
 
-	// 3. Approve -> resumes execution and populates ResultNote
+	// 3. Approve -> transitions to executing immediately and finishes asynchronously
 	reviewed, err := approvalSvc.Review(context.Background(), res.ApprovalID, 1, "approved", "LGTM for prod release", "manual")
 	if err != nil {
 		t.Fatalf("review approve failed: %v", err)
 	}
-	if reviewed.Status != "approved" || reviewed.ResultNote == "" || reviewed.ReviewerName != "admin" {
-		t.Fatalf("unexpected reviewed approval: %+v", reviewed)
+	if reviewed.Status != "executing" || reviewed.ReviewerName != "admin" {
+		t.Fatalf("expected immediate executing status, got %+v", reviewed)
+	}
+	if err := approvalSvc.WaitForPendingExecutions(context.Background()); err != nil {
+		t.Fatalf("WaitForPendingExecutions: %v", err)
+	}
+	finished, err := approvalSvc.Get(res.ApprovalID)
+	if err != nil || finished.Status != "approved" || finished.ResultNote == "" || finished.ReviewerName != "admin" {
+		t.Fatalf("unexpected finished approval: %+v err=%v", finished, err)
 	}
 
 	// Double review must fail with ErrApprovalNotPending

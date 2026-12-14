@@ -5,6 +5,7 @@ export interface AuthUser {
   role_name: string
   must_change_pwd: boolean
   enabled: boolean
+  permissions?: string[]
 }
 
 export interface SSOProvider {

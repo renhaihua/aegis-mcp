@@ -20,6 +20,7 @@ type Claims struct {
 	RoleID        uint   `json:"role_id"`
 	RoleName      string `json:"role_name"`
 	MustChangePwd bool   `json:"must_change_pwd"`
+	TokenVersion  int    `json:"tv"`
 	jwt.RegisteredClaims
 }
 
@@ -42,7 +43,7 @@ func DefaultJWTConfig(secret string) JWTConfig {
 }
 
 // GenerateAccessToken creates a signed JWT access token for the given user.
-func GenerateAccessToken(cfg JWTConfig, userID uint, username string, roleID uint, roleName string, mustChangePwd bool) (string, error) {
+func GenerateAccessToken(cfg JWTConfig, userID uint, username string, roleID uint, roleName string, mustChangePwd bool, tokenVersion int) (string, error) {
 	now := time.Now()
 	claims := Claims{
 		UserID:        userID,
@@ -50,6 +51,7 @@ func GenerateAccessToken(cfg JWTConfig, userID uint, username string, roleID uin
 		RoleID:        roleID,
 		RoleName:      roleName,
 		MustChangePwd: mustChangePwd,
+		TokenVersion:  tokenVersion,
 		RegisteredClaims: jwt.RegisteredClaims{
 			ExpiresAt: jwt.NewNumericDate(now.Add(cfg.AccessExpiry)),
 			IssuedAt:  jwt.NewNumericDate(now),

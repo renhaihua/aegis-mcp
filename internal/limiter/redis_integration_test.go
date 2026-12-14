@@ -36,9 +36,9 @@ func TestRedisLimiterRealIntegration(t *testing.T) {
 	tokenID := uint(time.Now().UnixNano() % 100000000)
 	day := time.Now().UTC().Format("2006-01-02")
 	keys := []string{
-		fmt.Sprintf("%s:%d:window", limiterKeyPrefix, tokenID),
-		fmt.Sprintf("%s:%d:sequence", limiterKeyPrefix, tokenID),
-		fmt.Sprintf("%s:%d:day:%s", limiterKeyPrefix, tokenID, day),
+		fmt.Sprintf("%s:{%d}:window", limiterKeyPrefix, tokenID),
+		fmt.Sprintf("%s:{%d}:sequence", limiterKeyPrefix, tokenID),
+		fmt.Sprintf("%s:{%d}:day:%s", limiterKeyPrefix, tokenID, day),
 	}
 	t.Cleanup(func() { _ = first.client.Del(ctx, keys...) })
 

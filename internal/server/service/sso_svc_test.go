@@ -32,23 +32,29 @@ func newSSOTestStack(t *testing.T) (*SSOService, *SettingsService, *UserService)
 func TestSSOStateSignAndVerify(t *testing.T) {
 	ssoSvc, _, _ := newSSOTestStack(t)
 
-	state, err := ssoSvc.signState("feishu")
+	state, err := ssoSvc.signState("feishu", "binding-1", "verifier-1")
 	if err != nil {
 		t.Fatalf("signState: %v", err)
 	}
-	provider, err := ssoSvc.verifyState(state)
+	provider, binding, verifier, err := ssoSvc.verifyState(state)
 	if err != nil {
 		t.Fatalf("verifyState: %v", err)
 	}
-	if provider != "feishu" {
-		t.Fatalf("expected provider feishu, got %q", provider)
+	if provider != "feishu" || binding != "binding-1" || verifier != "verifier-1" {
+		t.Fatalf("unexpected state payload: %q %q %q", provider, binding, verifier)
+	}
+	if !ssoSvc.consumeState(state) {
+		t.Fatal("first use of state must succeed")
+	}
+	if ssoSvc.consumeState(state) {
+		t.Fatal("replayed state must be rejected")
 	}
 
 	tampered := state[:len(state)-2] + "xy"
-	if _, err := ssoSvc.verifyState(tampered); err == nil {
+	if _, _, _, err := ssoSvc.verifyState(tampered); err == nil {
 		t.Fatal("expected tampered state to be rejected")
 	}
-	if _, err := ssoSvc.verifyState("garbage"); err == nil {
+	if _, _, _, err := ssoSvc.verifyState("garbage"); err == nil {
 		t.Fatal("expected malformed state to be rejected")
 	}
 }

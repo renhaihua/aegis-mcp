@@ -175,7 +175,7 @@ func TestRedisLimiterFailsClosedWhenRedisCommandFails(t *testing.T) {
 	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
 	t.Cleanup(func() { _ = client.Close() })
 	l := NewRedisLimiter(client)
-	if err := client.Set(context.Background(), limiterKeyPrefix+":7:window", "wrong-type", 0).Err(); err != nil {
+	if err := client.Set(context.Background(), limiterKeyPrefix+":{7}:window", "wrong-type", 0).Err(); err != nil {
 		t.Fatalf("seed conflicting key: %v", err)
 	}
 

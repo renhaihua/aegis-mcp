@@ -1,7 +1,11 @@
 # AegisMCP Agent 最小启动配置
 agent:
   port: 9100
-  token: "change-me-strong-agent-token"
+  # Replace with a unique random value (>= 32 chars), e.g. `openssl rand -hex 32`.
+  token: "REPLACE_WITH_STRONG_RANDOM_TOKEN"
+  # Production should terminate TLS on the Agent itself (or a trusted local proxy).
+  # tls_cert_file: /etc/aegis-agent/server.crt
+  # tls_key_file: /etc/aegis-agent/server.key
 
 security:
   allowed_paths:

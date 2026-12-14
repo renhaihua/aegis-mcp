@@ -47,6 +47,12 @@ func (g *SQLGuard) Validate(sql string) error {
 		return fmt.Errorf("sql must not be empty")
 	}
 
+	// MySQL executes the contents of versioned comments (/*!50000 ... */).
+	// Stripping them as ordinary comments would let DDL slip past the guard.
+	if strings.Contains(trimmed, "/*!") {
+		return fmt.Errorf("executable SQL comments (/*! ... */) are forbidden")
+	}
+
 	// Strip comments BEFORE counting statements: semicolons inside
 	// comments must not affect the single-statement rule, keeping the
 	// guard consistent with how the MySQL engine parses the statement.

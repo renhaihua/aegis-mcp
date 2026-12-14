@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
+	"os"
 	"os/exec"
 	"regexp"
 	"strings"
@@ -14,8 +15,13 @@ import (
 	"aegis-mcp/internal/security"
 )
 
-// validBranchRe restricts branch names to safe characters.
-var validBranchRe = regexp.MustCompile(`^[\w.\-/]+$`)
+// validBranchRe restricts branch names to safe characters. A leading dash or
+// ".." is rejected separately so git never interprets the value as an option.
+var validBranchRe = regexp.MustCompile(`^[A-Za-z0-9][\w.\-/]*$`)
+
+func validGitRef(ref string) bool {
+	return validBranchRe.MatchString(ref) && !strings.Contains(ref, "..")
+}
 
 // GitHandler handles Git operations.
 type GitHandler struct {
@@ -33,6 +39,11 @@ type GitPullRequest struct {
 	Branch   string `json:"branch"`
 	Remote   string `json:"remote"`
 	Timeout  int    `json:"timeout"`
+	// AuthUsername/AuthPassword are HTTPS credentials for private repositories.
+	// They are handed to git through GIT_ASKPASS, never through argv, the URL
+	// or a log line.
+	AuthUsername string `json:"auth_username,omitempty"`
+	AuthPassword string `json:"auth_password,omitempty"`
 }
 
 // HandleGitPull handles POST /api/git/pull.
@@ -51,7 +62,7 @@ func (h *GitHandler) HandleGitPull(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "branch is required")
 		return
 	}
-	if !validBranchRe.MatchString(req.Branch) {
+	if !validGitRef(req.Branch) {
 		writeError(w, http.StatusBadRequest, "invalid branch name: %s", req.Branch)
 		return
 	}
@@ -60,7 +71,7 @@ func (h *GitHandler) HandleGitPull(w http.ResponseWriter, r *http.Request) {
 	if remote == "" {
 		remote = "origin"
 	}
-	if !validBranchRe.MatchString(remote) {
+	if !validGitRef(remote) {
 		writeError(w, http.StatusBadRequest, "invalid remote name: %s", remote)
 		return
 	}
@@ -78,18 +89,33 @@ func (h *GitHandler) HandleGitPull(w http.ResponseWriter, r *http.Request) {
 		timeout = 60
 	}
 
-	log.Printf("[git] pulling branch %s from %s in %s", req.Branch, remote, req.RepoPath)
+	log.Printf("[git] pulling branch %s from %s in %s (credentials=%t)", req.Branch, remote, req.RepoPath, req.AuthPassword != "")
 
 	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(timeout)*time.Second)
 	defer cancel()
 
+	// Credentials travel through GIT_ASKPASS + the git child's environment only.
+	gitEnv := os.Environ()
+	cleanupAuth := func() {}
+	if req.AuthPassword != "" {
+		extra, cleanup, authErr := security.GitAuthEnv(req.AuthUsername, req.AuthPassword)
+		if authErr != nil {
+			writeError(w, http.StatusBadRequest, "invalid git credentials: %v", authErr)
+			return
+		}
+		cleanupAuth = cleanup
+		gitEnv = append(gitEnv, extra...)
+	}
+	defer cleanupAuth()
+
 	// Step 1: git fetch
 	fetchCmd := exec.CommandContext(ctx, "git", "fetch", remote)
 	fetchCmd.Dir = req.RepoPath
+	fetchCmd.Env = gitEnv
 	var fetchStderr bytes.Buffer
 	fetchCmd.Stderr = &fetchStderr
 	if err := fetchCmd.Run(); err != nil {
-		writeError(w, http.StatusInternalServerError, "git fetch failed: %v (%s)", err, fetchStderr.String())
+		writeError(w, http.StatusInternalServerError, "git fetch failed: %v (%s)", err, security.RedactGitOutput(fetchStderr.String(), req.AuthPassword))
 		return
 	}
 
@@ -106,11 +132,12 @@ func (h *GitHandler) HandleGitPull(w http.ResponseWriter, r *http.Request) {
 	// Step 3: git pull
 	pullCmd := exec.CommandContext(ctx, "git", "pull", remote, req.Branch)
 	pullCmd.Dir = req.RepoPath
+	pullCmd.Env = gitEnv
 	var pullStdout, pullStderr bytes.Buffer
 	pullCmd.Stdout = &pullStdout
 	pullCmd.Stderr = &pullStderr
 	if err := pullCmd.Run(); err != nil {
-		writeError(w, http.StatusInternalServerError, "git pull failed: %v (%s)", err, pullStderr.String())
+		writeError(w, http.StatusInternalServerError, "git pull failed: %v (%s)", err, security.RedactGitOutput(pullStderr.String(), req.AuthPassword))
 		return
 	}
 

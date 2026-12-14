@@ -28,9 +28,15 @@ func newDialector(cfg config.DatabaseSection) (gorm.Dialector, error) {
 			}
 		}
 		// WAL and busy_timeout prevent SQLITE_BUSY under concurrent gateway traffic.
-		pragmaDSN := dsn + "?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)"
-		if dsn == ":memory:" {
-			pragmaDSN = ":memory:"
+		// A DSN may already carry query parameters (`file:x.db?cache=shared`), so
+		// append with the correct separator instead of blindly adding "?".
+		pragmaDSN := dsn
+		if dsn != ":memory:" {
+			sep := "?"
+			if strings.Contains(dsn, "?") {
+				sep = "&"
+			}
+			pragmaDSN = dsn + sep + "_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)"
 		}
 		return sqlite.Open(pragmaDSN), nil
 	case "postgres":
@@ -64,6 +70,20 @@ func Init(cfg config.DatabaseSection) (*gorm.DB, error) {
 		}
 		// SQLite single-writer pool avoids lock contention while WAL allows concurrent reads.
 		sqlDB.SetMaxOpenConns(1)
+	} else if cfg.Driver == "postgres" {
+		sqlDB, err := db.DB()
+		if err != nil {
+			return nil, fmt.Errorf("unwrap sql.DB: %w", err)
+		}
+		sqlDB.SetMaxOpenConns(25)
+		sqlDB.SetMaxIdleConns(10)
+		// Serialise AutoMigrate across replicas; concurrent DDL on PostgreSQL
+		// otherwise deadlocks or races on index creation.
+		const migrationLockKey int64 = 0x41656769734D4350 // "AegisMCP"
+		if err := db.Exec("SELECT pg_advisory_lock(?)", migrationLockKey).Error; err != nil {
+			return nil, fmt.Errorf("acquire migration lock: %w", err)
+		}
+		defer db.Exec("SELECT pg_advisory_unlock(?)", migrationLockKey)
 	}
 
 	if err := db.AutoMigrate(model.AllCoreModels()...); err != nil {

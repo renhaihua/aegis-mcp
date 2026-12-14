@@ -132,6 +132,19 @@ func (s *MetricsService) GetSummary(days int) (*MetricsSummary, error) {
 	return &out, nil
 }
 
+// csvSafe neutralises spreadsheet formula injection: a cell beginning with
+// =, +, -, @, tab or CR would be executed as a formula by Excel/Sheets.
+func csvSafe(v string) string {
+	if v == "" {
+		return v
+	}
+	switch v[0] {
+	case '=', '+', '-', '@', '\t', '\r':
+		return "'" + v
+	}
+	return v
+}
+
 // ExportDORACSV renders deploy history rows as CSV bytes for compliance/DORA reporting.
 func (s *MetricsService) ExportDORACSV(days int) ([]byte, error) {
 	if days <= 0 || days > 365 {
@@ -153,11 +166,11 @@ func (s *MetricsService) ExportDORACSV(days int) ([]byte, error) {
 		_ = w.Write([]string{
 			strconv.FormatUint(uint64(r.ID), 10),
 			strconv.FormatUint(uint64(r.PipelineID), 10),
-			r.TriggerType,
-			r.ActorName,
-			r.Branch,
-			r.CommitSHA,
-			r.Status,
+			csvSafe(r.TriggerType),
+			csvSafe(r.ActorName),
+			csvSafe(r.Branch),
+			csvSafe(r.CommitSHA),
+			csvSafe(r.Status),
 			r.StartedAt.Format(time.RFC3339),
 			fmt.Sprintf("%d", dur),
 		})

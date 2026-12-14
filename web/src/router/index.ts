@@ -10,6 +10,7 @@ import AuditSettingsView from '../views/AuditSettingsView.vue'
 import LoginView from '../views/LoginView.vue'
 import ChangePasswordView from '../views/ChangePasswordView.vue'
 import SSOCallbackView from '../views/SSOCallbackView.vue'
+import NotFoundView from '../views/NotFoundView.vue'
 import { getToken, getUser } from '../api/client'
 
 const routes: RouteRecordRaw[] = [
@@ -35,7 +36,7 @@ const routes: RouteRecordRaw[] = [
     path: '/',
     component: MainLayout,
     children: [
-      { path: '', name: 'overview', component: OverviewView, meta: { title: '总览看板' } },
+      { path: '', name: 'overview', alias: '/overview', component: OverviewView, meta: { title: '总览看板' } },
       {
         path: 'approvals',
         name: 'approvals',
@@ -84,6 +85,7 @@ const routes: RouteRecordRaw[] = [
           title: '审计与设置',
         },
       },
+      { path: ':pathMatch(.*)*', name: 'not-found', component: NotFoundView, meta: { title: '页面不存在' } },
     ],
   },
 ]
@@ -96,7 +98,7 @@ const router = createRouter({
 router.beforeEach((to) => {
   const token = getToken()
   if (!to.meta.public && !token) {
-    return { path: '/login' }
+    return { path: '/login', query: { redirect: to.fullPath } }
   }
   if (to.path === '/login' && token) {
     const user = getUser()

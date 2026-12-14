@@ -1,5 +1,9 @@
 <template>
   <div class="space-y-6">
+    <n-alert v-if="loadError" type="error" closable @close="loadError = ''">
+      <div class="text-xs">{{ loadError }}</div>
+      <n-button size="tiny" secondary type="error" class="mt-2" @click="loadOverview">重试</n-button>
+    </n-alert>
     <div class="grid grid-cols-1 md:grid-cols-4 gap-4">
       <div v-for="card in statCards" :key="card.label" class="p-4 rounded-xl bg-slate-900/70 border border-slate-800">
         <div class="text-xs text-slate-400">{{ card.label }}</div>
@@ -152,14 +156,20 @@ const statCards = computed(() => [
 const providersText = computed(() => (overview.value.providers || []).join(', ') || 'builtin_ops')
 const recentDeployments = computed(() => overview.value.recent_deployments || [])
 
-onMounted(async () => {
+const loadError = ref('')
+
+async function loadOverview() {
   if (!getToken()) return
+  loadError.value = ''
   const [ovRes, mRes] = await Promise.allSettled([
     apiFetch<OverviewData>('/api/overview'),
     apiFetch<{ data: typeof metrics.value }>('/api/metrics/summary'),
   ])
   if (ovRes.status === 'fulfilled') {
     overview.value = ovRes.value
+  } else {
+    const reason: any = (ovRes as PromiseRejectedResult).reason
+    loadError.value = `加载总览数据失败：${reason?.message || reason}`
   }
   if (mRes.status === 'fulfilled' && mRes.value?.data) {
     metrics.value = {
@@ -168,5 +178,7 @@ onMounted(async () => {
       top_blocked_tools: mRes.value.data.top_blocked_tools || [],
     }
   }
-})
+}
+
+onMounted(loadOverview)
 </script>

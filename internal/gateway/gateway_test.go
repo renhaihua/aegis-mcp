@@ -6,16 +6,21 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"aegis-mcp/internal/audit"
 	"aegis-mcp/internal/limiter"
 	"aegis-mcp/internal/model"
+
+	"github.com/mark3labs/mcp-go/mcp"
 )
 
 func TestGatewayPipelineGuards(t *testing.T) {
 	gw := New(limiter.NewMemoryLimiter(), nil)
-	gw.RegisterProvider(NewBuiltinOpsProvider())
+	gw.RegisterProvider(newBuiltinOpsStub())
 
 	// 1. Production environment for agent must require approval (never bypassable).
 	res := gw.Invoke(context.Background(), CallRequest{
@@ -82,7 +87,7 @@ func TestGatewayPipelineGuards(t *testing.T) {
 
 func TestGatewayScopeAndEnvChecks(t *testing.T) {
 	gw := New(limiter.NewMemoryLimiter(), nil)
-	gw.RegisterProvider(NewBuiltinOpsProvider())
+	gw.RegisterProvider(newBuiltinOpsStub())
 
 	// Empty scopes MUST deny (fail-closed).
 	res := gw.Invoke(context.Background(), CallRequest{
@@ -218,13 +223,13 @@ func TestMCPAuthMiddlewareAndIPLockout(t *testing.T) {
 		t.Fatalf("expected 200 with valid Bearer, got %d", rec.Code)
 	}
 
-	// 2. Valid ?token= query param succeeds.
+	// 2. ?token= query param is rejected (tokens must not appear in URLs).
 	req = httptest.NewRequest(http.MethodGet, "/sse?token=aegis_secret_valid", nil)
 	req.RemoteAddr = "10.0.0.1:5001"
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200 with valid ?token=, got %d", rec.Code)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for ?token=, got %d", rec.Code)
 	}
 
 	// 3. 5 consecutive failures from 10.0.0.2 lock the IP for 15 minutes.
@@ -287,7 +292,7 @@ func (s *stubPolicyEvaluator) Evaluate(_ context.Context, _ PolicyEvalRequest) (
 
 func TestGatewayPolicyEvaluatorIntegration(t *testing.T) {
 	gw := New(limiter.NewMemoryLimiter(), nil)
-	gw.RegisterProvider(NewBuiltinOpsProvider())
+	gw.RegisterProvider(newBuiltinOpsStub())
 
 	baseReq := CallRequest{
 		ActorType:   "agent",
@@ -323,11 +328,27 @@ func TestGatewayPolicyEvaluatorIntegration(t *testing.T) {
 		t.Fatalf("expected ok on dev auto_approve, got %+v", res)
 	}
 
-	// 4. Policy auto_approve on prod -> defense-in-depth still forces approval_required!
+	// 4. Policy auto_approve on prod high-risk tool -> defense-in-depth still forces approval_required!
 	prodReq := baseReq
 	prodReq.Environment = "prod"
+	prodReq.ToolName = "pipeline_run"
 	if res := gw.Invoke(context.Background(), prodReq); res.Code != "approval_required" {
-		t.Fatalf("expected defense-in-depth approval_required on prod, got %+v", res)
+		t.Fatalf("expected defense-in-depth approval_required on prod high-risk tool, got %+v", res)
+	}
+
+	// 4b. Read-only tool (search_logs, HighRisk=false) on prod CAN be auto-approved if policy explicitly says auto_approve,
+	// whereas without auto_approve it still falls back to approval_required.
+	prodReadReq := baseReq
+	prodReadReq.Environment = "prod"
+	prodReadReq.ToolName = "search_logs"
+	if res := gw.Invoke(context.Background(), prodReadReq); res.Code != "ok" {
+		t.Fatalf("expected ok for prod read-only tool when policy auto_approves, got %+v", res)
+	}
+	gw.SetPolicyEvaluator(&stubPolicyEvaluator{
+		res: PolicyEvalResult{Decision: PolicyEffectRequireApproval, Reason: "default manual approval"},
+	})
+	if res := gw.Invoke(context.Background(), prodReadReq); res.Code != "approval_required" {
+		t.Fatalf("expected approval_required for prod read-only tool when policy requires approval, got %+v", res)
 	}
 
 	// 5. Policy evaluator error -> fail-safe approval_required.
@@ -336,5 +357,129 @@ func TestGatewayPolicyEvaluatorIntegration(t *testing.T) {
 	})
 	if res := gw.Invoke(context.Background(), baseReq); res.Code != "approval_required" {
 		t.Fatalf("expected fail-safe approval_required on policy error, got %+v", res)
+	}
+}
+
+func listToolsViaMCP(t *testing.T, gw *Gateway, ctx context.Context) []string {
+	t.Helper()
+	raw := gw.MCPServer().HandleMessage(ctx, []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+	resp, ok := raw.(mcp.JSONRPCResponse)
+	if !ok {
+		t.Fatalf("expected JSONRPCResponse, got %T (%+v)", raw, raw)
+	}
+	b, _ := json.Marshal(resp.Result)
+	var listRes mcp.ListToolsResult
+	if err := json.Unmarshal(b, &listRes); err != nil {
+		t.Fatalf("unmarshal ListToolsResult: %v", err)
+	}
+	names := make([]string, 0, len(listRes.Tools))
+	for _, tool := range listRes.Tools {
+		names = append(names, tool.Name)
+	}
+	return names
+}
+
+func TestToolsListDynamicFilterAndCoreInvocation(t *testing.T) {
+	var auditMu sync.Mutex
+	var captured []model.AuditLog
+	aw := audit.NewAsyncWriter(32, 1, 10*time.Millisecond, func(batch []model.AuditLog) error {
+		auditMu.Lock()
+		captured = append(captured, batch...)
+		auditMu.Unlock()
+		return nil
+	})
+	defer aw.Close()
+
+	gw := New(limiter.NewMemoryLimiter(), aw)
+	gw.RegisterProvider(newBuiltinOpsStub())
+
+	devUpstream := NewUpstreamProxyProvider(
+		model.UpstreamMCPServer{Name: "k8s_dev", Environment: "dev", Endpoint: "http://127.0.0.1:9999"},
+		nil,
+		[]model.UpstreamMCPTool{{FullName: "k8s_dev__get_pods", Original: "get_pods", Enabled: true, PinStatus: "approved", PinnedHash: "h1"}},
+	)
+	prodUpstream := NewUpstreamProxyProvider(
+		model.UpstreamMCPServer{Name: "k8s_prod", Environment: "prod", Endpoint: "http://127.0.0.1:9998"},
+		nil,
+		[]model.UpstreamMCPTool{{FullName: "k8s_prod__delete_pod", Original: "delete_pod", Enabled: true, PinStatus: "approved", PinnedHash: "h2"}},
+	)
+	gw.RegisterProvider(devUpstream)
+	gw.RegisterProvider(prodUpstream)
+
+	// 1. Missing token in context -> fail-closed empty tool list.
+	if got := listToolsViaMCP(t, gw, context.Background()); len(got) != 0 {
+		t.Fatalf("expected empty tools/list without token context, got %v", got)
+	}
+
+	// 2. Scoped + env-restricted token sees only authorized tools + approval_status.
+	devTok := &model.AgentToken{
+		ID:              101,
+		Name:            "dev-agent",
+		ScopesJSON:      `["builtin_ops:search_*","k8s_dev__*","k8s_prod__*","aegis_core:aegis_gateway_status"]`,
+		AllowedEnvsJSON: `["dev"]`,
+		Enabled:         true,
+	}
+	devCtx := WithAgentToken(context.Background(), devTok)
+	names := listToolsViaMCP(t, gw, devCtx)
+	nameSet := make(map[string]bool, len(names))
+	for _, n := range names {
+		nameSet[n] = true
+	}
+	for _, want := range []string{"search_logs", "k8s_dev__get_pods", "approval_status", "aegis_gateway_status"} {
+		if !nameSet[want] {
+			t.Fatalf("expected %q in filtered tools/list, got %v", want, names)
+		}
+	}
+	for _, forbid := range []string{"execute_command", "pipeline_run", "k8s_prod__delete_pod"} {
+		if nameSet[forbid] {
+			t.Fatalf("did not expect %q in filtered tools/list, got %v", forbid, names)
+		}
+	}
+
+	// 3. Invoke core tools with restricted AllowedEnvs=["dev"]: both approval_status
+	// (even without explicit aegis_core scope) and aegis_gateway_status succeed.
+	minimalTok := &model.AgentToken{
+		ID:              102,
+		Name:            "minimal-dev",
+		ScopesJSON:      `["builtin_ops:search_*","aegis_core:aegis_gateway_status"]`,
+		AllowedEnvsJSON: `["dev"]`,
+		Enabled:         true,
+	}
+	minCtx := WithAgentToken(context.Background(), minimalTok)
+	gw.SetApprovalHook(&miscApprovalHook{})
+	if res := gw.Invoke(minCtx, CallRequest{Provider: "aegis_core", ToolName: "approval_status", Arguments: map[string]any{"approval_id": 1}}); res.Code != "ok" {
+		t.Fatalf("expected approval_status to succeed for env-restricted token, got %+v", res)
+	}
+	if res := gw.Invoke(minCtx, CallRequest{Provider: "aegis_core", ToolName: "aegis_gateway_status"}); res.Code != "ok" {
+		t.Fatalf("expected aegis_gateway_status to succeed for env-restricted token, got %+v", res)
+	}
+
+	// 4. Calling a tool filtered out of tools/list via tools/call MUST still hit Gateway.Invoke(),
+	// return AI-Native denied result, and write an audit log entry.
+	callRaw := gw.MCPServer().HandleMessage(devCtx, []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"execute_command","arguments":{"environment":"dev"}}}`))
+	callResp, ok := callRaw.(mcp.JSONRPCResponse)
+	if !ok {
+		t.Fatalf("expected JSONRPCResponse on tools/call, got %T (%+v)", callRaw, callRaw)
+	}
+	resBytes, _ := json.Marshal(callResp.Result)
+	if !strings.Contains(string(resBytes), `denied`) {
+		t.Fatalf("expected AI-Native denied CallResult on filtered tool call, got %s", string(resBytes))
+	}
+
+	// 5. UnregisterProvider removes toolMeta entries cleanly.
+	gw.UnregisterProvider("k8s_dev")
+	gw.mu.RLock()
+	_, stillPresent := gw.toolMeta["k8s_dev__get_pods"]
+	gw.mu.RUnlock()
+	if stillPresent {
+		t.Fatal("expected UnregisterProvider to clean up toolMeta")
+	}
+
+	aw.Close()
+	auditMu.Lock()
+	auditCount := len(captured)
+	auditMu.Unlock()
+	if auditCount == 0 {
+		t.Fatal("expected audit logs for tool invocations")
 	}
 }

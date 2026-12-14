@@ -1,0 +1,595 @@
+openapi: 3.0.3
+info:
+  title: AegisMCP REST API
+  version: 0.4.0
+  description: |
+    AegisMCP（盾御 MCP）控制台与治理网关管理面 REST API 契约。
+    所有受保护端点均使用 `Authorization: Bearer <JWT>` 鉴权，并受 RBAC 权限控制。
+servers:
+  - url: http://localhost:8080
+    description: Local default Web & REST server
+
+tags:
+  - name: Health & Auth
+  - name: Overview & Metrics
+  - name: Approvals
+  - name: MCP Gateway
+  - name: Ops & Deploy
+  - name: Policies
+  - name: Tokens
+  - name: Audit & Settings
+  - name: IM Callbacks
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  schemas:
+    ErrorResponse:
+      type: object
+      properties:
+        error: { type: string }
+        code: { type: string }
+    ApprovalRequest:
+      type: object
+      properties:
+        id: { type: integer }
+        trace_id: { type: string }
+        actor_type: { type: string }
+        actor_name: { type: string }
+        provider: { type: string }
+        environment: { type: string }
+        tool_name: { type: string }
+        status:
+          type: string
+          enum: [pending, executing, approved, rejected, expired, execution_failed, auto_approved]
+        decision_source: { type: string, enum: [manual, policy, im_card] }
+        reviewer_name: { type: string }
+        review_note: { type: string }
+        result_note: { type: string }
+        expires_at: { type: string, format: date-time, nullable: true }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    PolicyRule:
+      type: object
+      properties:
+        id: { type: integer }
+        name: { type: string }
+        priority: { type: integer }
+        builtin: { type: boolean }
+        provider_pattern: { type: string }
+        env_pattern: { type: string }
+        tool_pattern: { type: string }
+        risk_scope: { type: string, enum: ["*", "read_only", "high_risk", ""] }
+        command_prefixes:
+          type: array
+          items: { type: string }
+        time_window: { type: string }
+        effect: { type: string, enum: [deny, require_approval, auto_approve] }
+        dry_run: { type: boolean }
+        enabled: { type: boolean }
+
+security:
+  - bearerAuth: []
+
+paths:
+  /api/health:
+    get:
+      tags: [Health & Auth]
+      security: []
+      summary: 服务健康检查
+      responses:
+        "200":
+          description: OK
+  /api/auth/login:
+    post:
+      tags: [Health & Auth]
+      security: []
+      summary: 用户名密码登录
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string }
+                password: { type: string }
+      responses:
+        "200": { description: 登录成功返回 access_token / refresh_token }
+        "401": { description: 凭据无效或触发限流 }
+  /api/auth/refresh:
+    post:
+      tags: [Health & Auth]
+      security: []
+      summary: 刷新 Access Token
+      responses:
+        "200": { description: 新 Access Token }
+  /api/auth/me:
+    get:
+      tags: [Health & Auth]
+      summary: 获取当前用户信息与权限
+      responses:
+        "200": { description: 当前用户 }
+  /api/auth/change-password:
+    post:
+      tags: [Health & Auth]
+      summary: 修改当前用户密码
+      responses:
+        "200": { description: 修改成功并签发新令牌 }
+  /api/auth/sso/providers:
+    get:
+      tags: [Health & Auth]
+      security: []
+      summary: 列出已启用的 SSO 登录入口
+      responses:
+        "200": { description: SSO 提供方列表 }
+  /api/auth/sso/{provider}/authorize:
+    get:
+      tags: [Health & Auth]
+      security: []
+      summary: 发起 SSO 授权重定向
+      parameters:
+        - in: path
+          name: provider
+          required: true
+          schema: { type: string, enum: [oidc, feishu, dingtalk] }
+      responses:
+        "302": { description: 重定向至 IdP }
+  /api/auth/sso/{provider}/callback:
+    get:
+      tags: [Health & Auth]
+      security: []
+      summary: SSO 回调换取登录态
+      parameters:
+        - in: path
+          name: provider
+          required: true
+          schema: { type: string }
+      responses:
+        "302": { description: 携带 Cookie 重定向至前端 /sso/callback }
+  /api/auth/sso/token:
+    get:
+      tags: [Health & Auth]
+      security: []
+      summary: 前端通过一次性 Cookie 换取 JWT
+      responses:
+        "200": { description: JWT 会话信息 }
+
+  /api/overview:
+    get:
+      tags: [Overview & Metrics]
+      summary: 获取总览核心指标
+      responses:
+        "200": { description: 总览统计 }
+  /api/metrics/summary:
+    get:
+      tags: [Overview & Metrics]
+      summary: 获取近 30 天 AI 自治与 DORA 交付简报
+      responses:
+        "200": { description: 指标汇总 }
+  /api/metrics/dora.csv:
+    get:
+      tags: [Overview & Metrics]
+      summary: 导出 DORA 交付简报 CSV
+      responses:
+        "200": { description: CSV 文件 }
+
+  /api/approvals:
+    get:
+      tags: [Approvals]
+      summary: 分页查询审批队列
+      parameters:
+        - in: query
+          name: status
+          schema: { type: string }
+        - in: query
+          name: environment
+          schema: { type: string }
+        - in: query
+          name: trace_id
+          schema: { type: string }
+        - in: query
+          name: page
+          schema: { type: integer }
+        - in: query
+          name: page_size
+          schema: { type: integer }
+      responses:
+        "200": { description: 审批列表 }
+  /api/approvals/{id}:
+    get:
+      tags: [Approvals]
+      summary: 获取单条审批详情
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: integer }
+      responses:
+        "200":
+          description: 审批详情
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: "#/components/schemas/ApprovalRequest" }
+  /api/approvals/{id}/review:
+    post:
+      tags: [Approvals]
+      summary: 批准或驳回审批单（批准时异步恢复执行）
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: integer }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [decision]
+              properties:
+                decision: { type: string, enum: [approved, rejected] }
+                note: { type: string }
+      responses:
+        "200": { description: 已驳回 }
+        "202": { description: 已批准并进入异步执行（status=executing） }
+        "409": { description: 审批单已处理或已过期 }
+  /api/approvals/{id}/replay:
+    get:
+      tags: [Approvals]
+      summary: 获取一屏 Trace 全链路回放
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: integer }
+      responses:
+        "200": { description: 全链路回放数据 }
+
+  /api/im/callback/{channel}:
+    get:
+      tags: [IM Callbacks]
+      security: []
+      summary: 企微回调 URL 校验（echostr 解密验证）
+      parameters:
+        - in: path
+          name: channel
+          required: true
+          schema: { type: string, enum: [wecom] }
+      responses:
+        "200": { description: 明文 echostr }
+        "401": { description: 验签失败 }
+    post:
+      tags: [IM Callbacks]
+      security: []
+      summary: 接收 IM 交互式卡片回调（支持平台原生协议与 X-Aegis 签名桥接）
+      parameters:
+        - in: path
+          name: channel
+          required: true
+          schema: { type: string, enum: [feishu, dingtalk, wecom] }
+      responses:
+        "200": { description: 审批触发成功或挑战响应 }
+        "401": { description: 验签/时间戳校验失败 }
+        "403": { description: 通道未启用或操作人未映射/无权限 }
+
+  /api/upstream-servers:
+    get:
+      tags: [MCP Gateway]
+      summary: 列出纳管的上游 MCP Server
+      responses:
+        "200": { description: 上游服务列表 }
+    post:
+      tags: [MCP Gateway]
+      summary: 注册外部 Upstream MCP Server（支持 pin_mode：tofu | strict）
+      responses:
+        "201": { description: 创建成功 }
+  /api/upstream-servers/{id}:
+    put:
+      tags: [MCP Gateway]
+      summary: 更新上游 MCP Server（含 pin_mode）
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: integer }
+      responses:
+        "200": { description: 更新成功 }
+    delete:
+      tags: [MCP Gateway]
+      summary: 删除上游 MCP Server
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: integer }
+      responses:
+        "200": { description: 删除成功 }
+  /api/upstream-servers/{id}/test:
+    post:
+      tags: [MCP Gateway]
+      summary: 探测上游连通性
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: integer }
+      responses:
+        "200": { description: 探测结果 }
+  /api/upstream-servers/{id}/sync:
+    post:
+      tags: [MCP Gateway]
+      summary: 同步上游 tools/list 并热注册到网关
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: integer }
+      responses:
+        "200": { description: 同步成功 }
+  /api/upstream-servers/{id}/tools:
+    get:
+      tags: [MCP Gateway]
+      summary: 查看已同步的工具清单（含 pinned_hash / pin_status / poison_risk_level）
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: integer }
+      responses:
+        "200": { description: 工具列表 }
+  /api/upstream-servers/tools/{id}:
+    patch:
+      tags: [MCP Gateway]
+      summary: 调整上游工具启用状态与高危标记（非 approved 状态禁止直接启用）
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: integer }
+      responses:
+        "200": { description: 更新成功 }
+        "400": { description: 非法状态切换（未通过钉扎复核） }
+  /api/upstream-servers/tools/{id}/approve-pin:
+    post:
+      tags: [MCP Gateway]
+      summary: 人工复核通过上游工具定义变更并重新钉扎指纹（支持 expected_hash 并发校验）
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: integer }
+      responses:
+        "200": { description: 重新钉扎成功并热上线 }
+        "404": { description: 工具不存在 }
+        "409": { description: 上游工具在复核期间再次发生变更（expected_hash 不匹配） }
+  /api/upstream-servers/tools/{id}/reject-pin:
+    post:
+      tags: [MCP Gateway]
+      summary: 驳回上游工具变更并永久封禁（blocked）
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: integer }
+      responses:
+        "200": { description: 已封禁并从网关摘除 }
+        "404": { description: 工具不存在 }
+
+  /api/nodes:
+    get:
+      tags: [Ops & Deploy]
+      summary: 列出受管 Agent 节点
+      responses: { "200": { description: 节点列表 } }
+    post:
+      tags: [Ops & Deploy]
+      summary: 注册 Agent 节点
+      responses: { "201": { description: 创建成功 } }
+  /api/nodes/{id}/check:
+    post:
+      tags: [Ops & Deploy]
+      summary: 探测单节点健康状态
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: integer }
+      responses: { "200": { description: 探活结果 } }
+  /api/repositories:
+    get:
+      tags: [Ops & Deploy]
+      summary: 列出 Git 构建仓库
+      responses: { "200": { description: 仓库列表 } }
+    post:
+      tags: [Ops & Deploy]
+      summary: 新增 Git 构建仓库
+      responses: { "201": { description: 创建成功 } }
+  /api/pipelines:
+    get:
+      tags: [Ops & Deploy]
+      summary: 列出部署流水线
+      responses: { "200": { description: 流水线列表 } }
+    post:
+      tags: [Ops & Deploy]
+      summary: 创建部署流水线
+      responses: { "201": { description: 创建成功 } }
+  /api/pipelines/{id}/run:
+    post:
+      tags: [Ops & Deploy]
+      summary: 异步执行流水线（构建-上传-重启-探活-日志提取）
+      description: 立即入队并返回 history_id；通过对 /api/deploy-histories/{id} 轮询获取终态。同一 idempotency_key 重试不会重复部署，流水线已有执行中任务时返回 409 busy。
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: integer }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                branch: { type: string, description: 构建分支 }
+                idempotency_key: { type: string, description: 去重键（重试返回同一 history_id） }
+                wait_seconds: { type: integer, minimum: 0, maximum: 30, description: 可选阻塞等待秒数，默认 0 立即返回 }
+      responses:
+        "202": { description: 已入队（code=accepted，含 history_id）或已进入人工审批 }
+        "409": { description: 流水线已有执行中的任务（code=busy，返回当前 history_id） }
+  /api/pipelines/{id}/rollback:
+    post:
+      tags: [Ops & Deploy]
+      summary: SHA256 校验一键回滚（异步）
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: integer }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                artifact_id: { type: integer, description: 目标制品版本，省略时使用最新版本 }
+                idempotency_key: { type: string }
+                wait_seconds: { type: integer, minimum: 0, maximum: 30 }
+      responses:
+        "202": { description: 回滚已入队（code=accepted，含 history_id）或已进入人工审批 }
+        "409": { description: 流水线已有执行中的任务（code=busy） }
+  /api/deploy-histories:
+    get:
+      tags: [Ops & Deploy]
+      summary: 查询部署历史
+      responses: { "200": { description: 历史列表 } }
+  /api/deploy-histories/{id}:
+    get:
+      tags: [Ops & Deploy]
+      summary: 获取单次部署详情与节点明细
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: integer }
+      responses: { "200": { description: 部署详情 } }
+
+  /api/policies:
+    get:
+      tags: [Policies]
+      summary: 列出所有安全策略规则
+      responses: { "200": { description: 策略列表 } }
+    post:
+      tags: [Policies]
+      summary: 创建 Policy-as-Code 策略规则
+      responses: { "201": { description: 创建成功 } }
+  /api/policies/templates:
+    get:
+      tags: [Policies]
+      summary: 获取开箱策略模板列表
+      responses: { "200": { description: 模板列表 } }
+  /api/policies/apply-template:
+    post:
+      tags: [Policies]
+      summary: 一键应用预置策略模板
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [template_id]
+              properties:
+                template_id: { type: string }
+                mode: { type: string, enum: [merge, replace_non_builtin] }
+      responses: { "200": { description: 应用后策略列表 } }
+  /api/policies/dry-run:
+    post:
+      tags: [Policies]
+      summary: 策略模拟测算
+      responses: { "200": { description: 测算决策结果 } }
+  /api/policies/{id}:
+    put:
+      tags: [Policies]
+      summary: 更新非内置策略
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: integer }
+      responses: { "200": { description: 更新成功 } }
+    delete:
+      tags: [Policies]
+      summary: 删除非内置策略
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: integer }
+      responses: { "200": { description: 删除成功 } }
+
+  /api/tokens:
+    get:
+      tags: [Tokens]
+      summary: 列出 Agent Token
+      responses: { "200": { description: Token 列表 } }
+    post:
+      tags: [Tokens]
+      summary: 创建 Agent Token
+      responses: { "201": { description: 创建成功 } }
+  /api/tokens/{id}/rotate:
+    post:
+      tags: [Tokens]
+      summary: 零停机轮换 Agent Token
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: integer }
+      responses: { "200": { description: 新明文 Token } }
+
+  /api/audit/logs:
+    get:
+      tags: [Audit & Settings]
+      summary: 多维检索全链路审计日志
+      responses: { "200": { description: 审计日志分页列表 } }
+  /api/audit/export.csv:
+    get:
+      tags: [Audit & Settings]
+      summary: 导出审计日志 CSV
+      responses: { "200": { description: CSV 文件 } }
+  /api/settings:
+    get:
+      tags: [Audit & Settings]
+      summary: 获取脱敏后的运行时系统设置（IM/SSO/脱敏/Agent模板）
+      responses: { "200": { description: 系统设置与密钥存在状态 } }
+    put:
+      tags: [Audit & Settings]
+      summary: 更新运行时设置（IM/SSO 密钥加密落库）
+      responses: { "200": { description: 保存成功 } }
+  /api/settings/im/test:
+    post:
+      tags: [Audit & Settings]
+      summary: 发送 IM 审批通道测试卡片
+      responses: { "200": { description: 推送成功 } }
+  /api/users:
+    get:
+      tags: [Audit & Settings]
+      summary: 列出平台用户
+      responses: { "200": { description: 用户列表 } }
+    post:
+      tags: [Audit & Settings]
+      summary: 创建平台用户
+      responses: { "201": { description: 创建成功 } }
+  /api/roles:
+    get:
+      tags: [Audit & Settings]
+      summary: 列出 RBAC 角色
+      responses: { "200": { description: 角色列表 } }

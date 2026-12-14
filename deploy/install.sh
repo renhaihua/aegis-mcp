@@ -179,6 +179,37 @@ if [ "$INSTALL_AGENT" = "1" ]; then
 fi
 
 # ---------------------------------------------------------------------------
+# 5.1 生成外部主密钥与 Agent 令牌（幂等；占位值会导致进程拒绝启动）
+# ---------------------------------------------------------------------------
+ENV_FILE="$CONFIG_DIR/aegis.env"
+if [ "$INSTALL_SERVER" = "1" ]; then
+  if [ ! -f "$ENV_FILE" ]; then
+    umask 077
+    printf 'AEGIS_MASTER_KEY=%s\n' "$(openssl rand -hex 32 2>/dev/null || head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')" > "$ENV_FILE"
+    chown root:"$RUN_GROUP" "$ENV_FILE"
+    chmod 0640 "$ENV_FILE"
+    log_info "已生成外部主密钥: $ENV_FILE（请务必备份，丢失后已加密数据无法解密）"
+  else
+    log_info "主密钥已存在，保留: $ENV_FILE"
+  fi
+fi
+
+if [ "$INSTALL_AGENT" = "1" ]; then
+  AGENT_TOKEN_FILE="$CONFIG_DIR/agent.token"
+  if grep -q 'REPLACE_WITH_STRONG_RANDOM_TOKEN\|change-me-strong-agent-token' "$CONFIG_DIR/aegis-agent.yaml" 2>/dev/null; then
+    NEW_TOKEN="$(openssl rand -hex 32 2>/dev/null || head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+    sed_inplace "s|REPLACE_WITH_STRONG_RANDOM_TOKEN|${NEW_TOKEN}|" "$CONFIG_DIR/aegis-agent.yaml"
+    sed_inplace "s|change-me-strong-agent-token|${NEW_TOKEN}|" "$CONFIG_DIR/aegis-agent.yaml"
+    umask 077
+    printf '%s\n' "$NEW_TOKEN" > "$AGENT_TOKEN_FILE"
+    chown root:"$RUN_GROUP" "$AGENT_TOKEN_FILE"
+    chmod 0640 "$AGENT_TOKEN_FILE"
+    log_info "已生成 Agent 节点令牌（请在 Server 端 Ops & Deploy -> Nodes 登记同一 token）"
+    log_info "令牌文件: $AGENT_TOKEN_FILE"
+  fi
+fi
+
+# ---------------------------------------------------------------------------
 # 6. 安装 systemd 单元
 # ---------------------------------------------------------------------------
 SYSTEMD_DIR="${AEGIS_SYSTEMD_DIR:-/etc/systemd/system}"

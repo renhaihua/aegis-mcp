@@ -8,13 +8,21 @@
           处理被策略引擎拦截的高危 MCP 工具调用，批准后自动恢复执行并回写结果；支持对全部审批与自动放行动作进行全链路回放。
         </p>
       </div>
-      <div class="flex items-center gap-2">
+      <div class="flex flex-wrap items-center gap-2">
+        <n-input v-model:value="searchInput" size="small" clearable placeholder="Trace ID / 工具名 / 发起方" style="width: 220px" @keyup.enter="applySearch" />
         <n-select
           v-model:value="statusFilter"
           size="small"
-          style="width: 235px"
+          style="width: 180px"
           :options="statusOptions"
-          @update:value="fetchApprovals"
+          @update:value="applyFilters"
+        />
+        <n-select
+          v-model:value="envFilter"
+          size="small"
+          style="width: 130px"
+          :options="envOptions"
+          @update:value="applyFilters"
         />
         <n-button size="small" secondary @click="fetchApprovals">刷新</n-button>
       </div>
@@ -130,6 +138,16 @@
           </tbody>
         </table>
       </div>
+      <div v-if="total > pageSize" class="flex items-center justify-between px-4 py-3 border-t border-slate-800 text-xs text-slate-400">
+        <span>共 {{ total }} 条 · 第 {{ page }} / {{ Math.max(1, Math.ceil(total / pageSize)) }} 页</span>
+        <n-pagination
+          v-model:page="page"
+          :page-size="pageSize"
+          :item-count="total"
+          size="small"
+          @update:page="fetchApprovals"
+        />
+      </div>
     </div>
 
     <!-- 审批确认弹窗 -->
@@ -232,7 +250,8 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { onMounted, onUnmounted, ref } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { useMessage } from 'naive-ui'
 import { apiFetch } from '../api/client'
 
@@ -272,9 +291,17 @@ interface ReplayData {
 }
 
 const message = useMessage()
+const route = useRoute()
+const router = useRouter()
 const items = ref<ApprovalItem[]>([])
 const loading = ref(false)
 const statusFilter = ref('')
+const envFilter = ref('')
+const searchInput = ref('')
+const searchQuery = ref('')
+const page = ref(1)
+const pageSize = 50
+const total = ref(0)
 
 const showReviewModal = ref(false)
 const reviewTarget = ref<ApprovalItem | null>(null)
@@ -286,10 +313,20 @@ const showReplay = ref(false)
 const loadingReplay = ref(false)
 const replayData = ref<ReplayData | null>(null)
 
+const envOptions = [
+  { label: '全部环境', value: '' },
+  { label: 'dev', value: 'dev' },
+  { label: 'test', value: 'test' },
+  { label: 'staging', value: 'staging' },
+  { label: 'prod', value: 'prod' },
+]
+
 const statusOptions = [
   { label: '全部状态', value: '' },
   { label: '待审批 (pending)', value: 'pending' },
+  { label: '执行中 (executing)', value: 'executing' },
   { label: '已批准 (approved)', value: 'approved' },
+  { label: '执行失败 (execution_failed)', value: 'execution_failed' },
   { label: '自动放行 (auto_approved)', value: 'auto_approved' },
   { label: '已驳回 (rejected)', value: 'rejected' },
   { label: '已过期 (expired)', value: 'expired' },
@@ -301,6 +338,7 @@ function countByStatus(st: string) {
 
 function statusTagType(st: string) {
   if (st === 'approved' || st === 'auto_approved') return 'success'
+  if (st === 'executing') return 'info'
   if (st === 'pending') return 'warning'
   return 'error'
 }
@@ -308,7 +346,9 @@ function statusTagType(st: string) {
 function statusLabel(st: string) {
   const map: Record<string, string> = {
     pending: '待审批',
+    executing: '执行中',
     approved: '已批准',
+    execution_failed: '执行失败',
     auto_approved: '自动放行',
     rejected: '已驳回',
     expired: '已过期',
@@ -331,16 +371,112 @@ function prettyJSON(v: any) {
   }
 }
 
-async function fetchApprovals() {
-  loading.value = true
+function syncURL() {
+  const query: Record<string, string> = {}
+  if (statusFilter.value) query.status = statusFilter.value
+  if (envFilter.value) query.environment = envFilter.value
+  if (searchQuery.value) query.trace_id = searchQuery.value
+  if (page.value > 1) query.page = String(page.value)
+  router.replace({ query })
+}
+
+function applyFilters() {
+  page.value = 1
+  fetchApprovals()
+}
+
+function applySearch() {
+  searchQuery.value = searchInput.value.trim()
+  applyFilters()
+}
+
+let pollTimer: number | null = null
+const deepLinkID = ref<number | null>(null)
+const deepLinkAction = ref<'approve' | 'reject' | null>(null)
+
+function stopPolling() {
+  if (pollTimer !== null) {
+    window.clearInterval(pollTimer)
+    pollTimer = null
+  }
+}
+
+function syncPolling() {
+  const hasExecuting = items.value.some((i) => i.status === 'executing')
+  if (hasExecuting && pollTimer === null) {
+    pollTimer = window.setInterval(() => {
+      fetchApprovals(true)
+    }, 3000)
+  } else if (!hasExecuting) {
+    stopPolling()
+  }
+}
+
+async function fetchApprovals(silent = false) {
+  if (!silent) loading.value = true
   try {
-    const qs = statusFilter.value ? `?status=${encodeURIComponent(statusFilter.value)}` : ''
-    const resp = await apiFetch<{ items: ApprovalItem[] }>(`/api/approvals${qs}`)
+    const params = new URLSearchParams()
+    if (statusFilter.value) params.set('status', statusFilter.value)
+    if (envFilter.value) params.set('environment', envFilter.value)
+    if (searchQuery.value) params.set('trace_id', searchQuery.value)
+    params.set('page', String(page.value))
+    params.set('page_size', String(pageSize))
+    syncURL()
+    const resp = await apiFetch<{ items: ApprovalItem[]; total: number }>(`/api/approvals?${params.toString()}`)
     items.value = resp.items || []
+    total.value = resp.total || 0
+    syncPolling()
   } catch (err: any) {
-    message.error(err?.message || '加载审批列表失败')
+    if (!silent) message.error(err?.message || '加载审批列表失败')
   } finally {
-    loading.value = false
+    if (!silent) loading.value = false
+  }
+}
+
+function restoreFromURL() {
+  const q = route.query
+  if (typeof q.status === 'string') statusFilter.value = q.status
+  if (typeof q.environment === 'string') envFilter.value = q.environment
+  if (typeof q.trace_id === 'string') {
+    searchQuery.value = q.trace_id
+    searchInput.value = q.trace_id
+  }
+  if (typeof q.page === 'string') {
+    const n = Number(q.page)
+    if (Number.isFinite(n) && n > 0) page.value = n
+  }
+  if (typeof q.id === 'string') {
+    const idNum = Number(q.id)
+    if (Number.isFinite(idNum) && idNum > 0) {
+      deepLinkID.value = idNum
+      if (q.action === 'approve' || q.action === 'reject') {
+        deepLinkAction.value = q.action
+      }
+    }
+  }
+}
+
+async function handleDeepLink() {
+  if (!deepLinkID.value) return
+  const targetId = deepLinkID.value
+  const action = deepLinkAction.value
+  deepLinkID.value = null
+  deepLinkAction.value = null
+  try {
+    const resp = await apiFetch<{ data: ApprovalItem }>(`/api/approvals/${targetId}`)
+    const item = resp.data
+    if (item.status === 'pending' && action) {
+      openReviewModal(item, action === 'approve' ? 'approved' : 'rejected')
+    } else {
+      await openReplayDrawer(item)
+      if (action && item.status !== 'pending') {
+        message.info(`审批单 #${item.id} 当前状态为「${statusLabel(item.status)}」，已为你打开回放详情`)
+      }
+    }
+  } catch (err: any) {
+    message.error(err?.message || `加载审批单 #${targetId} 失败`)
+  } finally {
+    syncURL()
   }
 }
 
@@ -359,7 +495,7 @@ async function submitReview() {
       method: 'POST',
       body: JSON.stringify({ decision: reviewDecision.value, note: reviewNote.value.trim() }),
     })
-    message.success(reviewDecision.value === 'approved' ? '已批准并恢复执行' : '已驳回审批单')
+    message.success(reviewDecision.value === 'approved' ? '已批准，后台正在异步恢复执行' : '已驳回审批单')
     showReviewModal.value = false
     await fetchApprovals()
   } catch (err: any) {
@@ -384,5 +520,11 @@ async function openReplayDrawer(item: ApprovalItem) {
   }
 }
 
-onMounted(fetchApprovals)
+onMounted(async () => {
+  restoreFromURL()
+  await fetchApprovals()
+  await handleDeepLink()
+})
+
+onUnmounted(stopPolling)
 </script>

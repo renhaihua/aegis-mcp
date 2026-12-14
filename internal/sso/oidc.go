@@ -31,12 +31,31 @@ type oidcTokenResponse struct {
 }
 
 type oidcClaims struct {
-	Subject           string `json:"sub"`
-	Email             string `json:"email"`
-	Name              string `json:"name"`
-	PreferredUsername string `json:"preferred_username"`
-	Issuer            string `json:"iss"`
-	ExpiresAt         int64  `json:"exp"`
+	Subject           string   `json:"sub"`
+	Email             string   `json:"email"`
+	Name              string   `json:"name"`
+	PreferredUsername string   `json:"preferred_username"`
+	Issuer            string   `json:"iss"`
+	ExpiresAt         int64    `json:"exp"`
+	Audience          audClaim `json:"aud"`
+	Nonce             string   `json:"nonce"`
+}
+
+// audClaim accepts the OIDC "aud" claim in both string and array form.
+type audClaim []string
+
+func (a *audClaim) UnmarshalJSON(data []byte) error {
+	var single string
+	if err := json.Unmarshal(data, &single); err == nil {
+		*a = audClaim{single}
+		return nil
+	}
+	var many []string
+	if err := json.Unmarshal(data, &many); err != nil {
+		return err
+	}
+	*a = audClaim(many)
+	return nil
 }
 
 type oidcProvider struct {
@@ -80,8 +99,8 @@ func (p *oidcProvider) discovery(ctx context.Context) (*oidcDiscovery, error) {
 	if err := json.NewDecoder(resp.Body).Decode(&disc); err != nil {
 		return nil, fmt.Errorf("decode oidc discovery: %w", err)
 	}
-	if disc.AuthorizeEndpoint == "" || disc.TokenEndpoint == "" || disc.JWKSURI == "" {
-		return nil, errors.New("oidc discovery missing required endpoints")
+	if disc.Issuer == "" || disc.AuthorizeEndpoint == "" || disc.TokenEndpoint == "" || disc.JWKSURI == "" {
+		return nil, errors.New("oidc discovery missing required endpoints or issuer")
 	}
 	p.disc = &disc
 	p.jwks = newJWKSCache(p.client, disc.JWKSURI)
@@ -98,6 +117,10 @@ func (p *oidcProvider) AuthorizeURL(state string) (string, error) {
 	q.Set("client_id", p.cfg.ClientID)
 	q.Set("redirect_uri", p.cfg.RedirectURI)
 	q.Set("state", state)
+	if p.cfg.CodeChallenge != "" {
+		q.Set("code_challenge", p.cfg.CodeChallenge)
+		q.Set("code_challenge_method", "S256")
+	}
 	scopes := p.cfg.Scopes
 	if scopes == "" {
 		scopes = "openid profile email"
@@ -116,6 +139,9 @@ func (p *oidcProvider) Exchange(ctx context.Context, code string) (*Identity, er
 	form.Set("code", code)
 	form.Set("redirect_uri", p.cfg.RedirectURI)
 	form.Set("client_id", p.cfg.ClientID)
+	if p.cfg.CodeVerifier != "" {
+		form.Set("code_verifier", p.cfg.CodeVerifier)
+	}
 	if p.cfg.ClientSecret != "" {
 		form.Set("client_secret", p.cfg.ClientSecret)
 	}
@@ -196,11 +222,33 @@ func (p *oidcProvider) verifyIDToken(ctx context.Context, idToken string) (*oidc
 	if err := json.Unmarshal(payload, &claims); err != nil {
 		return nil, err
 	}
-	if claims.Issuer != "" && disc.Issuer != "" && claims.Issuer != disc.Issuer {
-		return nil, errors.New("id_token issuer mismatch")
+	// Strict claim validation: iss/exp/aud/nonce are mandatory. A missing
+	// claim is a rejection, not a "skip validation" signal.
+	if claims.Issuer == "" || claims.Issuer != disc.Issuer {
+		return nil, errors.New("id_token issuer mismatch or missing")
 	}
-	if claims.ExpiresAt > 0 && time.Now().Unix() > claims.ExpiresAt {
+	if claims.ExpiresAt == 0 {
+		return nil, errors.New("id_token missing expiry")
+	}
+	if time.Now().Unix() > claims.ExpiresAt {
 		return nil, errors.New("id_token has expired")
+	}
+	audience := p.cfg.ExpectedAudience
+	if audience == "" {
+		audience = p.cfg.ClientID
+	}
+	audOK := false
+	for _, aud := range claims.Audience {
+		if aud != "" && aud == audience {
+			audOK = true
+			break
+		}
+	}
+	if !audOK {
+		return nil, errors.New("id_token audience mismatch")
+	}
+	if p.cfg.ExpectedNonce == "" || claims.Nonce == "" || claims.Nonce != p.cfg.ExpectedNonce {
+		return nil, errors.New("id_token nonce mismatch or missing")
 	}
 	if claims.Subject == "" {
 		return nil, errors.New("id_token missing subject")

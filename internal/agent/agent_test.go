@@ -18,7 +18,7 @@ func newTestAgent(t *testing.T) (*Agent, string) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "aegis-agent.yaml")
 	cfg := &config.AgentConfig{
-		Agent: config.AgentSection{Port: 9100, Token: "secret-agent-token"},
+		Agent: config.AgentSection{Port: 9100, Token: "secret-agent-token-0123456789abcdef"},
 		Security: config.SecuritySection{
 			AllowedPaths:    []string{dir},
 			AllowedCommands: []string{"echo", "ls"},
@@ -56,7 +56,7 @@ func TestAgentAuthAndHealth(t *testing.T) {
 
 	// Valid X-Agent-Token -> 200
 	req = httptest.NewRequest(http.MethodGet, "/api/capabilities", nil)
-	req.Header.Set("X-Agent-Token", "secret-agent-token")
+	req.Header.Set("X-Agent-Token", "secret-agent-token-0123456789abcdef")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -74,7 +74,7 @@ func TestAgentConfigHotReloadAndStatePermissions(t *testing.T) {
 	// Invalid relative path rejected
 	badBody := `{"security":{"allowed_paths":["relative/path"],"allowed_commands":["echo"]}}`
 	req := httptest.NewRequest(http.MethodPut, "/api/config", strings.NewReader(badBody))
-	req.Header.Set("Authorization", "Bearer secret-agent-token")
+	req.Header.Set("Authorization", "Bearer secret-agent-token-0123456789abcdef")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
@@ -97,7 +97,7 @@ func TestAgentConfigHotReloadAndStatePermissions(t *testing.T) {
 	}
 	raw, _ := json.Marshal(payload)
 	req = httptest.NewRequest(http.MethodPut, "/api/config", bytes.NewReader(raw))
-	req.Header.Set("Authorization", "Bearer secret-agent-token")
+	req.Header.Set("Authorization", "Bearer secret-agent-token-0123456789abcdef")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -115,7 +115,7 @@ func TestAgentConfigHotReloadAndStatePermissions(t *testing.T) {
 
 	// Verify hot-swapped CommandGuard now blocks "echo" and allows "pwd"
 	execReq := httptest.NewRequest(http.MethodPost, "/api/exec", strings.NewReader(`{"command":"echo hi"}`))
-	execReq.Header.Set("Authorization", "Bearer secret-agent-token")
+	execReq.Header.Set("Authorization", "Bearer secret-agent-token-0123456789abcdef")
 	execRec := httptest.NewRecorder()
 	h.ServeHTTP(execRec, execReq)
 	if execRec.Code != http.StatusForbidden {
@@ -123,7 +123,7 @@ func TestAgentConfigHotReloadAndStatePermissions(t *testing.T) {
 	}
 
 	pwdReq := httptest.NewRequest(http.MethodPost, "/api/exec", strings.NewReader(`{"command":"pwd"}`))
-	pwdReq.Header.Set("Authorization", "Bearer secret-agent-token")
+	pwdReq.Header.Set("Authorization", "Bearer secret-agent-token-0123456789abcdef")
 	pwdRec := httptest.NewRecorder()
 	h.ServeHTTP(pwdRec, pwdReq)
 	if pwdRec.Code != http.StatusOK {
@@ -153,7 +153,7 @@ func TestAgentTailErrorsEndpoint(t *testing.T) {
 		"context_lines": 1,
 	})
 	req := httptest.NewRequest(http.MethodPost, "/api/log/tail-errors", bytes.NewReader(body))
-	req.Header.Set("Authorization", "Bearer secret-agent-token")
+	req.Header.Set("Authorization", "Bearer secret-agent-token-0123456789abcdef")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -177,7 +177,7 @@ func TestAgentTailErrorsEndpoint(t *testing.T) {
 	// Path outside allowed_paths must be rejected with 403
 	badBody, _ := json.Marshal(map[string]any{"path": "/etc/passwd"})
 	req = httptest.NewRequest(http.MethodPost, "/api/log/tail-errors", bytes.NewReader(badBody))
-	req.Header.Set("Authorization", "Bearer secret-agent-token")
+	req.Header.Set("Authorization", "Bearer secret-agent-token-0123456789abcdef")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden {

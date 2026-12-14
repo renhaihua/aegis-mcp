@@ -12,6 +12,9 @@ import (
 const (
 	dingtalkDefaultAPIBase  = "https://api.dingtalk.com"
 	dingtalkDefaultAuthBase = "https://login.dingtalk.com"
+	// DingTalk's new OpenAPI user-info endpoint. The legacy /v1.0/userinfo
+	// path is deprecated and returns 404 on some tenants.
+	dingtalkDefaultUserInfoPath = "/v1.0/contact/users/me"
 )
 
 type dingtalkProvider struct {
@@ -83,7 +86,14 @@ func (p *dingtalkProvider) Exchange(ctx context.Context, code string) (*Identity
 		return nil, fmt.Errorf("dingtalk token endpoint returned no accessToken")
 	}
 
-	userReq, err := http.NewRequestWithContext(ctx, http.MethodGet, p.apiBase()+"/v1.0/userinfo", nil)
+	userInfoPath := strings.TrimSpace(p.cfg.UserInfoPath)
+	if userInfoPath == "" {
+		userInfoPath = dingtalkDefaultUserInfoPath
+	}
+	if !strings.HasPrefix(userInfoPath, "/") {
+		userInfoPath = "/" + userInfoPath
+	}
+	userReq, err := http.NewRequestWithContext(ctx, http.MethodGet, p.apiBase()+userInfoPath, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -99,6 +109,7 @@ func (p *dingtalkProvider) Exchange(ctx context.Context, code string) (*Identity
 	var user struct {
 		UnionID string `json:"unionId"`
 		OpenID  string `json:"openId"`
+		Nick    string `json:"nick"`
 		Name    string `json:"name"`
 	}
 	if err := json.NewDecoder(userResp.Body).Decode(&user); err != nil {
@@ -108,9 +119,11 @@ func (p *dingtalkProvider) Exchange(ctx context.Context, code string) (*Identity
 	if subject == "" {
 		return nil, fmt.Errorf("dingtalk user info missing subject identifier")
 	}
+	// The new endpoint returns `nick`; older payloads used `name`.
+	displayName := firstNonEmpty(user.Nick, user.Name, subject)
 	return &Identity{
 		Subject:  subject,
-		Username: firstNonEmpty(user.Name, subject),
-		Nickname: user.Name,
+		Username: displayName,
+		Nickname: displayName,
 	}, nil
 }
