@@ -34,6 +34,7 @@
 2. **剩余非代码交付项**：
    - 演示视频录制（媒体交付物，需人工录制）。
    - 至少 3 个外部种子团队在测试/预发环境试用验证。
+3. **发布基线（2026-12-14）**：已打 tag `v0.4.1`（Phase 4 收尾）与 `v0.5.0`（流水线异步化 + 幂等 + Git 凭据），离线包 `dist/aegis-mcp-0.5.0-linux-{amd64,arm64}.tar.gz` 含 `SHA256SUMS`；变更记录见 [CHANGELOG.md](../../CHANGELOG.md)，升级步骤见 [UPGRADE_v0.4_to_v0.5.md](../deployment/UPGRADE_v0.4_to_v0.5.md)。
 
 ---
 

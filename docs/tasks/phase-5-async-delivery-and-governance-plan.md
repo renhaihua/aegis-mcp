@@ -315,7 +315,9 @@ T0.2 审计脱敏 + 审批参数加密、T0.3 审批终态语义（`deploy_faile
 | T1.7 | ✅ | 单测/集成：状态机、幂等、busy、恢复、凭据加解密与清除；真实双进程 E2E 23 项检查全通过 | `go test ./...`、覆盖率门禁全 OK、`.tmp/e2e_async.py` 23/23 |
 | T1.8 | ✅ | README、AI 接入指南、OpenAPI、本计划与项目规划同步异步契约与凭据说明 | 见对应文档 diff |
 
-**出口（G1）现状**：入队 P95 <1s（实测毫秒级）、同 key 重试零重复部署、10 分钟级部署因异步化不再触发 120s HTTP 超时——均已验证；`v0.5.0` tag 发布可在合并后执行。
+**出口（G1）现状**：入队 P95 <1s（实测毫秒级）、同 key 重试零重复部署、10 分钟级部署因异步化不再触发 120s HTTP 超时——均已验证。
+
+**发布记录（2026-12-14）**：`v0.4.1`（Phase 4 收尾，tag 含 Release 校验和一致性修复）与 `v0.5.0`（WP1 异步交付 + Git 凭据）已打 annotated tag，工作区变更已提交并合入 `dev`；离线包由 `make package VERSION=0.5.0` 产出（linux amd64/arm64 + `SHA256SUMS`，校验通过，包内二进制版本号为 `0.5.0`）。变更与升级说明见 [CHANGELOG.md](../../CHANGELOG.md) 与 [UPGRADE_v0.4_to_v0.5.md](../deployment/UPGRADE_v0.4_to_v0.5.md)。
 
 ### 验证中发现并修复的缺陷
 
