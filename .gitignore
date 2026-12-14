@@ -25,7 +25,11 @@ web/dist/
 bin/
 dist/
 
+# Local scratch / verification workspaces
+.tmp/
+
 # IDE & OS
 .idea/
+.openidea/
 .vscode/
 .DS_Store

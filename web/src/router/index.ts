@@ -36,7 +36,7 @@ const routes: RouteRecordRaw[] = [
     path: '/',
     component: MainLayout,
     children: [
-      { path: '', name: 'overview', component: OverviewView, meta: { title: '总览看板' } },
+      { path: '', name: 'overview', alias: '/overview', component: OverviewView, meta: { title: '总览看板' } },
       {
         path: 'approvals',
         name: 'approvals',
