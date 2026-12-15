@@ -372,8 +372,10 @@
                 <tr>
                   <th class="px-4 py-3 font-medium">用户名</th>
                   <th class="px-4 py-3 font-medium">角色</th>
+                  <th class="px-4 py-3 font-medium">IM 身份</th>
                   <th class="px-4 py-3 font-medium">状态</th>
                   <th class="px-4 py-3 font-medium">创建时间</th>
+                  <th class="px-4 py-3 font-medium text-right">操作</th>
                 </tr>
               </thead>
               <tbody class="divide-y divide-slate-800/70">
@@ -381,6 +383,20 @@
                   <td class="px-4 py-3 font-medium text-slate-100">{{ u.username }}</td>
                   <td class="px-4 py-3">
                     <n-tag size="small" type="info" :bordered="false">{{ u.role?.name || u.role_id }}</n-tag>
+                  </td>
+                  <td class="px-4 py-3">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <n-tag
+                        v-for="(val, ch) in parseIMIdentities(u)"
+                        :key="ch"
+                        size="small"
+                        type="success"
+                        :bordered="false"
+                      >
+                        {{ imChannelLabel(String(ch)) }}: {{ val }}
+                      </n-tag>
+                      <span v-if="!Object.keys(parseIMIdentities(u)).length" class="text-xs text-slate-500">未绑定</span>
+                    </div>
                   </td>
                   <td class="px-4 py-3">
                     <n-switch
@@ -391,6 +407,9 @@
                     />
                   </td>
                   <td class="px-4 py-3 text-xs text-slate-400">{{ formatTime(u.created_at) }}</td>
+                  <td class="px-4 py-3 text-right">
+                    <n-button size="tiny" secondary @click="openIMBinding(u)">绑定 IM</n-button>
+                  </td>
                 </tr>
               </tbody>
             </table>
@@ -469,6 +488,38 @@
         <div class="flex justify-end gap-2">
           <n-button @click="showUserModal = false">取消</n-button>
           <n-button type="primary" :loading="creatingUser" @click="createUser">创建用户</n-button>
+        </div>
+      </template>
+    </n-modal>
+
+    <!-- IM 身份绑定 Modal -->
+    <n-modal
+      v-model:show="showIMBindingModal"
+      preset="card"
+      :title="`IM 身份绑定 · ${imBindingUser?.username || ''}`"
+      style="width: 480px"
+    >
+      <div class="space-y-4">
+        <div class="text-xs text-slate-400">
+          填写各 IM 平台中的用户标识，审批卡片回调将按此绑定识别审批人（留空即解绑，立即生效）。
+        </div>
+        <div>
+          <label class="block text-xs text-slate-300 mb-1">飞书 open_id / user_id</label>
+          <n-input v-model:value="imBindingForm.feishu" placeholder="例如 ou_xxxxxxxx" />
+        </div>
+        <div>
+          <label class="block text-xs text-slate-300 mb-1">钉钉 userId / senderStaffId</label>
+          <n-input v-model:value="imBindingForm.dingtalk" placeholder="例如 staff-123456" />
+        </div>
+        <div>
+          <label class="block text-xs text-slate-300 mb-1">企业微信 userid</label>
+          <n-input v-model:value="imBindingForm.wecom" placeholder="例如 zhangsan" />
+        </div>
+      </div>
+      <template #footer>
+        <div class="flex justify-end gap-2">
+          <n-button @click="showIMBindingModal = false">取消</n-button>
+          <n-button type="primary" :loading="savingIMBinding" @click="saveIMBinding">保存绑定</n-button>
         </div>
       </template>
     </n-modal>
@@ -558,6 +609,10 @@ const roles = ref<any[]>([])
 const showUserModal = ref(false)
 const creatingUser = ref(false)
 const userForm = ref({ username: '', password: '', role_id: 2 })
+const showIMBindingModal = ref(false)
+const savingIMBinding = ref(false)
+const imBindingUser = ref<any>(null)
+const imBindingForm = ref({ feishu: '', dingtalk: '', wecom: '' })
 const metricsSummary = ref<any>(null)
 
 const ssoProviders = [
@@ -823,6 +878,51 @@ async function toggleUserStatus(u: any, enabled: boolean) {
     message.success(enabled ? `已启用 ${u.username}` : `已停用 ${u.username}`)
   } catch (err: any) {
     message.error(err?.message || '更新状态失败')
+  }
+}
+
+function parseIMIdentities(u: any): Record<string, string> {
+  try {
+    const raw = u?.im_identities_json
+    if (!raw) return {}
+    const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw
+    return parsed && typeof parsed === 'object' ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+function imChannelLabel(ch: string): string {
+  const labels: Record<string, string> = { feishu: '飞书', dingtalk: '钉钉', wecom: '企微' }
+  return labels[ch] || ch
+}
+
+function openIMBinding(u: any) {
+  imBindingUser.value = u
+  const ids = parseIMIdentities(u)
+  imBindingForm.value = {
+    feishu: ids.feishu || '',
+    dingtalk: ids.dingtalk || '',
+    wecom: ids.wecom || '',
+  }
+  showIMBindingModal.value = true
+}
+
+async function saveIMBinding() {
+  if (!imBindingUser.value) return
+  savingIMBinding.value = true
+  try {
+    await apiFetch(`/api/users/${imBindingUser.value.id}/im-identities`, {
+      method: 'PUT',
+      body: JSON.stringify(imBindingForm.value),
+    })
+    message.success(`已更新 ${imBindingUser.value.username} 的 IM 身份绑定`)
+    showIMBindingModal.value = false
+    await fetchRBAC()
+  } catch (err: any) {
+    message.error(err?.message || '更新 IM 身份绑定失败')
+  } finally {
+    savingIMBinding.value = false
   }
 }
 

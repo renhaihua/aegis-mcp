@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -144,7 +145,7 @@ func (h *IMCallbackHandler) handleAegisBridgeCallback(c *gin.Context, channel st
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid JSON payload"})
 		return
 	}
-	h.resolveAndReview(c, channel, payload.ApprovalID, payload.Decision, "", payload.Operator, payload.Note)
+	h.resolveAndReview(c, channel, payload.ApprovalID, payload.Decision, nil, payload.Operator, payload.Note)
 }
 
 func (h *IMCallbackHandler) handleNativeCallback(c *gin.Context, channel string, chCfg service.IMChannelSettings, rawBody []byte) {
@@ -181,22 +182,31 @@ func (h *IMCallbackHandler) handleNativeCallback(c *gin.Context, channel string,
 		c.JSON(http.StatusOK, parsed.ChallengeResponse)
 		return
 	}
-	h.resolveAndReview(c, channel, parsed.ApprovalID, parsed.Decision, parsed.ExternalUserID, parsed.Operator, parsed.Note)
+	h.resolveAndReview(c, channel, parsed.ApprovalID, parsed.Decision, parsed.ExternalUserIDs, parsed.Operator, parsed.Note)
 }
 
-func (h *IMCallbackHandler) resolveAndReview(c *gin.Context, channel string, approvalID uint, decision, externalUserID, operator, note string) {
-	var (
-		user *model.User
-		err  error
-	)
-	if strings.TrimSpace(externalUserID) != "" {
-		user, err = h.userSvc.GetBySSOIdentity(channel, externalUserID)
+// resolveAndReview maps an IM callback actor to a platform user in priority
+// order: explicit IM identity bindings -> SSO provider/subject -> username
+// bridge. It then re-checks enablement and approval permission before review.
+func (h *IMCallbackHandler) resolveAndReview(c *gin.Context, channel string, approvalID uint, decision string, externalUserIDs []string, operator, note string) {
+	user := h.findUserByExternalIDs(channel, externalUserIDs)
+	if user == nil && strings.TrimSpace(operator) != "" {
+		if u, err := h.userSvc.GetByUsername(strings.TrimSpace(operator)); err == nil && u != nil {
+			user = u
+		}
 	}
-	if (user == nil || err != nil) && strings.TrimSpace(operator) != "" {
-		user, err = h.userSvc.GetByUsername(strings.TrimSpace(operator))
+	if user == nil {
+		c.JSON(http.StatusForbidden, gin.H{
+			"code":  "im_operator_unmapped",
+			"error": "IM operator is not bound to any active platform user; ask an administrator to bind the IM identity in Audit & Settings > Users & Roles, or approve via the console link",
+		})
+		return
 	}
-	if err != nil || user == nil || !user.Enabled {
-		c.JSON(http.StatusForbidden, gin.H{"error": "IM operator is not mapped to an active platform user"})
+	if !user.Enabled {
+		c.JSON(http.StatusForbidden, gin.H{
+			"code":  "im_operator_disabled",
+			"error": fmt.Sprintf("IM operator is mapped to disabled platform user %q; ask an administrator to enable the account", user.Username),
+		})
 		return
 	}
 	allowed, err := h.userSvc.HasPermission(user.RoleID, "approval:review")
@@ -218,6 +228,33 @@ func (h *IMCallbackHandler) resolveAndReview(c *gin.Context, channel string, app
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"data": reviewed, "channel": channel})
+}
+
+func (h *IMCallbackHandler) findUserByExternalIDs(channel string, externalUserIDs []string) *model.User {
+	ids := make([]string, 0, len(externalUserIDs))
+	seen := make(map[string]struct{}, len(externalUserIDs))
+	for _, raw := range externalUserIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	for _, id := range ids {
+		if u, err := h.userSvc.GetByIMIdentity(channel, id); err == nil && u != nil {
+			return u
+		}
+	}
+	for _, id := range ids {
+		if u, err := h.userSvc.GetBySSOIdentity(channel, id); err == nil && u != nil {
+			return u
+		}
+	}
+	return nil
 }
 
 func firstNonEmptyHeader(c *gin.Context, names ...string) string {

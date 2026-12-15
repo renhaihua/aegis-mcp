@@ -323,9 +323,19 @@ T0.2 审计脱敏 + 审批参数加密、T0.3 审批终态语义（`deploy_faile
 
 - **产物版本 ID 同毫秒碰撞**（`internal/agent/handler/artifact.go`）：归档 ID = `时间戳(毫秒) + sha256 前 12 位`，同一毫秒内重复部署同一份产物会命中同一目录，后一次覆盖前一次，版本被吞（表现为 retention 只保留 1 份、回滚目标丢失）。改为 `os.Mkdir` 原子占位 + 序号后缀分配唯一版本目录，新增 `artifact_unique_test.go` 回归用例（6 次极速归档必须得到 6 个版本），并以 4 个并发测试进程复跑确认不再抖动。
 
+### WP2（v0.5.0 IM 真实闭环）— 代码项 T2.1/T2.2/T2.3 已完成，T2.4/T2.5 待办
+
+| ID | 状态 | 落地要点 | 证据 |
+|---|---|---|---|
+| T2.1 | ✅ | `User.IMIdentitiesJSON`（`{"feishu":"ou_x","dingtalk":"staffId","wecom":"userid"}`，JSON 明文）；`UserService.SetIMIdentities` 校验渠道/长度/空白并禁止跨用户重复绑定；`PUT /api/users/:id/im-identities`；审计与设置 > 用户与角色新增绑定/解绑弹窗；解绑即时生效 | `user_im_identity_test.go`、`handlers_test.go`（含 REST 审计记录断言） |
+| T2.2 | ✅ | `resolveAndReview` 映射顺序改为 IM 绑定表 → SSO provider/subject → 用户名 bridge；钉钉同时提取 `userId`/`senderStaffId`、企微 `FromUserName`、飞书多候选 ID；未绑定/停用返回 `im_operator_unmapped`/`im_operator_disabled` 可行动错误 | `im_identity_test.go`（飞书/钉钉/企微/桥接 + 优先级 + 未绑定/停用）、`native_callback_test.go` |
+| T2.3 | ✅ | 按 T0.6 方案 B 降级：钉钉保持深链/桥接审批，不提供原生卡片回调选项 | 前端 `callbackModeOptions` 与文档话术一致 |
+| T2.4 | ⏳ | 三端真实租户验收矩阵（需真实飞书/企微/钉钉租户配合，非代码阻塞） | 待补充验收记录 |
+| T2.5 | ⏳ | `docs/deployment/IM_APPROVAL_SETUP.md` 尚未产出 | — |
+
 ### 尚未启动
 
-- **WP2**：IM 身份绑定（`users.im_identities_json`）与三端真租户验收矩阵，需要真实飞书/企微/钉钉租户配合，属于非代码阻塞项。
+- **WP2 剩余**：T2.4 三端真租户验收矩阵与 T2.5 IM 接入运维文档。
 - **WP3**：SSE 上游、私网白名单 UI、OAuth 2.1、身份透传，按计划为条件批次（需 ≥2 家种子客户明确需求）。
 
 > **工作量估算备注**：单人执行约 14–16 周。若资源只有 1 人，建议砍掉 WP3 的 T3.3/T3.6，并把 T3.4/T3.5 合并为“OAuth 静态凭据 + 文档”过渡方案。

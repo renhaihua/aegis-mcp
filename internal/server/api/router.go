@@ -366,6 +366,24 @@ func NewRouter(deps RouterDeps) *gin.Engine {
 				}
 				c.JSON(http.StatusCreated, gin.H{"data": u})
 			})
+			protected.PUT("/users/:id/im-identities", middleware.RequirePermission(deps.UserSvc, "settings:write"), func(c *gin.Context) {
+				id, err := parseUintParam(c, "id")
+				if err != nil {
+					c.JSON(http.StatusBadRequest, gin.H{"error": "invalid user id"})
+					return
+				}
+				var body map[string]string
+				if err := c.ShouldBindJSON(&body); err != nil {
+					c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+					return
+				}
+				u, err := deps.UserSvc.SetIMIdentities(id, body)
+				if err != nil {
+					c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+					return
+				}
+				c.JSON(http.StatusOK, gin.H{"data": u})
+			})
 			protected.PATCH("/users/:id/status", middleware.RequirePermission(deps.UserSvc, "settings:write"), func(c *gin.Context) {
 				id, err := parseUintParam(c, "id")
 				if err != nil {

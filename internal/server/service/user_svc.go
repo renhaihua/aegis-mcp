@@ -158,6 +158,105 @@ func (s *UserService) GetBySSOIdentity(provider, subject string) (*model.User, e
 	return &user, nil
 }
 
+// GetByIMIdentity loads a user with Role by an explicitly bound IM identity.
+func (s *UserService) GetByIMIdentity(channel, externalID string) (*model.User, error) {
+	channel = strings.ToLower(strings.TrimSpace(channel))
+	externalID = strings.TrimSpace(externalID)
+	if channel == "" || externalID == "" {
+		return nil, gorm.ErrRecordNotFound
+	}
+	var users []model.User
+	if err := s.db.Preload("Role").
+		Where("im_identities_json IS NOT NULL AND im_identities_json <> ''").
+		Find(&users).Error; err != nil {
+		return nil, err
+	}
+	for i := range users {
+		if identities := parseIMIdentities(users[i].IMIdentitiesJSON); identities[channel] == externalID {
+			return &users[i], nil
+		}
+	}
+	return nil, gorm.ErrRecordNotFound
+}
+
+var validIMChannels = map[string]bool{"feishu": true, "dingtalk": true, "wecom": true}
+
+// SetIMIdentities replaces the IM identity bindings for userID. Empty values
+// remove the binding for that channel; the change takes effect immediately
+// because callbacks resolve against the database on every request.
+func (s *UserService) SetIMIdentities(id uint, identities map[string]string) (*model.User, error) {
+	var user model.User
+	if err := s.db.Preload("Role").First(&user, id).Error; err != nil {
+		return nil, errors.New("user not found")
+	}
+	clean := make(map[string]string)
+	for rawChannel, rawValue := range identities {
+		channel := strings.ToLower(strings.TrimSpace(rawChannel))
+		if !validIMChannels[channel] {
+			return nil, fmt.Errorf("unsupported IM channel %q (allowed: feishu, dingtalk, wecom)", rawChannel)
+		}
+		value := strings.TrimSpace(rawValue)
+		if value == "" {
+			continue
+		}
+		if len(value) > 255 {
+			return nil, fmt.Errorf("IM identity for %s is too long (max 255 characters)", channel)
+		}
+		if strings.ContainsAny(value, " \t\r\n") {
+			return nil, fmt.Errorf("IM identity for %s must not contain whitespace or control characters", channel)
+		}
+		clean[channel] = value
+	}
+	if len(clean) > 0 {
+		var others []model.User
+		if err := s.db.Where("id <> ? AND im_identities_json IS NOT NULL AND im_identities_json <> ''", id).
+			Find(&others).Error; err != nil {
+			return nil, err
+		}
+		for _, other := range others {
+			existing := parseIMIdentities(other.IMIdentitiesJSON)
+			for channel, value := range clean {
+				if existing[channel] == value {
+					return nil, fmt.Errorf("IM identity %s=%q is already bound to user %q; unbind it there first", channel, value, other.Username)
+				}
+			}
+		}
+	}
+	raw := ""
+	if len(clean) > 0 {
+		encoded, err := json.Marshal(clean)
+		if err != nil {
+			return nil, err
+		}
+		raw = string(encoded)
+	}
+	if err := s.db.Model(&user).Update("im_identities_json", raw).Error; err != nil {
+		return nil, err
+	}
+	user.IMIdentitiesJSON = raw
+	return &user, nil
+}
+
+func parseIMIdentities(raw string) map[string]string {
+	out := make(map[string]string)
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return out
+	}
+	var decoded map[string]string
+	if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
+		return out
+	}
+	for rawKey, rawVal := range decoded {
+		key := strings.ToLower(strings.TrimSpace(rawKey))
+		val := strings.TrimSpace(rawVal)
+		if key != "" && val != "" {
+			out[key] = val
+		}
+	}
+	return out
+}
+
 // ListUsers returns all users with their roles.
 func (s *UserService) ListUsers() ([]model.User, error) {
 	var users []model.User

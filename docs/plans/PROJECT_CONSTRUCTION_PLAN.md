@@ -246,7 +246,7 @@ flowchart LR
 > 详细 WBS、验收标准与执行状态见 [docs/tasks/phase-5-async-delivery-and-governance-plan.md](../tasks/phase-5-async-delivery-and-governance-plan.md)。
 - **WP0 v0.4.1 收尾（已完成）**：审计脱敏与审批参数加密、审批终态语义、XFF 可信代理、Release 校验和、钉钉原生回调降级决策（方案 B）、CI service 容器与覆盖率门禁。
 - **WP1 v0.5.0 异步交付 + Git 凭据（已完成）**：`pipeline_run`/`pipeline_rollback` 立即返回 `accepted` + `history_id`（实测 <1s），`pipeline_status` 轮询终态；同 key 重试零重复部署；同流水线并发触发返回 `busy`；重启后无幽灵任务；私有仓库 HTTPS Token 加密落库且无 TLS 时 fail-closed。
-- **WP2 IM 真实闭环（待真租户验收）**：身份绑定与三端真租户验收；钉钉话术已按方案 B 降级。
+- **WP2 IM 真实闭环（代码项已完成，待真租户验收）**：T2.1 用户 IM 身份绑定（`users.im_identities_json` + `PUT /api/users/:id/im-identities` + 前端绑定 UI）、T2.2 回调映射顺序（IM 绑定 → SSO → 用户名，钉钉双 ID、企微 `FromUserName`）与 T2.3 钉钉方案 B 降级均已落地；剩余 T2.4 三端真租户验收与 T2.5 `IM_APPROVAL_SETUP.md` 文档。
 - **WP3 上游治理 v0.6.0（条件启动）**：待至少 2 家种子客户明确需要内网 MCP 纳管后启动。
 
 ---

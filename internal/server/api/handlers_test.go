@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"aegis-mcp/internal/audit"
 	"aegis-mcp/internal/auth"
@@ -591,6 +593,38 @@ func TestSettingsHandlers(t *testing.T) {
 
 	rec = env.do(t, http.MethodPost, "/api/users", map[string]any{"username": "", "password": "short"})
 	env.expect(t, rec, http.StatusBadRequest, "create user invalid")
+
+	rec = env.do(t, http.MethodPut, fmt.Sprintf("/api/users/%d/im-identities", created.Data.ID), map[string]any{
+		"feishu": "ou_alice", "dingtalk": "staff-alice", "wecom": "alice-wc",
+	})
+	env.expect(t, rec, http.StatusOK, "bind user im identities")
+	var bound struct {
+		Data model.User `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &bound)
+	if !strings.Contains(bound.Data.IMIdentitiesJSON, `"feishu":"ou_alice"`) {
+		t.Fatalf("im identities not persisted: %q", bound.Data.IMIdentitiesJSON)
+	}
+	rec = env.do(t, http.MethodPut, fmt.Sprintf("/api/users/%d/im-identities", created.Data.ID), map[string]any{"slack": "u1"})
+	env.expect(t, rec, http.StatusBadRequest, "bind user im identities invalid channel")
+	rec = env.do(t, http.MethodPut, "/api/users/abc/im-identities", map[string]any{"feishu": "x"})
+	env.expect(t, rec, http.StatusBadRequest, "bind user im identities invalid id")
+	rec = env.do(t, http.MethodPut, "/api/users/9999/im-identities", map[string]any{"feishu": "x"})
+	env.expect(t, rec, http.StatusBadRequest, "bind user im identities missing user")
+	deadline := time.Now().Add(2 * time.Second)
+	var imAuditCount int64
+	for time.Now().Before(deadline) {
+		env.db.Model(&model.AuditLog{}).
+			Where("action = ? AND actor_name = ?", "PUT /api/users/:id/im-identities", "admin").
+			Count(&imAuditCount)
+		if imAuditCount > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if imAuditCount == 0 {
+		t.Fatal("expected audit record for IM identity binding change")
+	}
 
 	rec = env.do(t, http.MethodPatch, fmt.Sprintf("/api/users/%d/status", created.Data.ID), map[string]any{"enabled": false})
 	env.expect(t, rec, http.StatusOK, "disable user")

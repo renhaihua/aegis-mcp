@@ -13,11 +13,14 @@ type User struct {
 	Enabled       bool   `gorm:"default:true" json:"enabled"`
 	// TokenVersion is embedded in access tokens; bumping it invalidates every
 	// previously issued token for this user (password change / disable).
-	TokenVersion int       `gorm:"not null;default:0" json:"-"`
-	SSOProvider  string    `gorm:"size:32;index:idx_user_sso_identity;default:''" json:"sso_provider,omitempty"`
-	SSOSubject   string    `gorm:"size:255;index:idx_user_sso_identity;default:''" json:"sso_subject,omitempty"`
-	CreatedAt    time.Time `json:"created_at"`
-	UpdatedAt    time.Time `json:"updated_at"`
+	TokenVersion int    `gorm:"not null;default:0" json:"-"`
+	SSOProvider  string `gorm:"size:32;index:idx_user_sso_identity;default:''" json:"sso_provider,omitempty"`
+	SSOSubject   string `gorm:"size:255;index:idx_user_sso_identity;default:''" json:"sso_subject,omitempty"`
+	// IMIdentitiesJSON maps IM channel names to external user IDs for callback
+	// identity resolution: {"feishu":"ou_x","dingtalk":"staffId","wecom":"userid"}.
+	IMIdentitiesJSON string    `gorm:"type:text" json:"im_identities_json,omitempty"`
+	CreatedAt        time.Time `json:"created_at"`
+	UpdatedAt        time.Time `json:"updated_at"`
 }
 
 // Role defines route-level RBAC permissions (admin / operator / developer / auditor).

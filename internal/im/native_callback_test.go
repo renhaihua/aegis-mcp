@@ -112,6 +112,9 @@ func TestFeishuNativeCallbackVerificationAndDecryption(t *testing.T) {
 	if err != nil || res.ApprovalID != 77 || res.Decision != "approved" || res.ExternalUserID != "ou_12345" {
 		t.Fatalf("feishu action failed: res=%+v err=%v", res, err)
 	}
+	if len(res.ExternalUserIDs) == 0 || res.ExternalUserIDs[0] != "ou_12345" {
+		t.Fatalf("feishu candidate ids missing: %+v", res.ExternalUserIDs)
+	}
 
 	// 3. invalid signature rejected
 	if _, err := ParseFeishuNativeCallback(cfg, ts, nonce, "bad-sig", encAction); err == nil {
@@ -130,6 +133,14 @@ func TestDingTalkNativeCallbackSignatureAndPayload(t *testing.T) {
 	res, err := ParseDingTalkNativeCallback(cfg, ts, sig, body)
 	if err != nil || res.ApprovalID != 88 || res.Decision != "rejected" || res.ExternalUserID != "dt-staff-1" {
 		t.Fatalf("dingtalk native callback failed: res=%+v err=%v", res, err)
+	}
+
+	// Both userId and senderStaffId are exposed as candidate identities.
+	bothBody := []byte(`{"userId":"dt-user-1","senderStaffId":"dt-staff-1","content":"{\"cardPrivateData\":{\"params\":{\"approval_id\":89,\"decision\":\"approved\"}}}"}`)
+	res, err = ParseDingTalkNativeCallback(cfg, ts, sig, bothBody)
+	if err != nil || res.ApprovalID != 89 || len(res.ExternalUserIDs) != 2 ||
+		res.ExternalUserIDs[0] != "dt-user-1" || res.ExternalUserIDs[1] != "dt-staff-1" {
+		t.Fatalf("dingtalk candidate ids failed: res=%+v err=%v", res, err)
 	}
 
 	if _, err := ParseDingTalkNativeCallback(cfg, ts, "bad-sign", body); err == nil {
@@ -165,6 +176,9 @@ func TestWeComNativeCallbackURLVerifyAndEventDecrypt(t *testing.T) {
 	res, err := ParseWeComNativeCallback(cfg, postSig, ts, nonce, rawBody)
 	if err != nil || res.ApprovalID != 99 || res.Decision != "approved" || res.ExternalUserID != "zhangsan" {
 		t.Fatalf("wecom native callback failed: res=%+v err=%v", res, err)
+	}
+	if len(res.ExternalUserIDs) != 1 || res.ExternalUserIDs[0] != "zhangsan" {
+		t.Fatalf("wecom candidate ids failed: %+v", res.ExternalUserIDs)
 	}
 
 	if _, err := ParseWeComNativeCallback(cfg, "deadbeef", ts, nonce, rawBody); err == nil {

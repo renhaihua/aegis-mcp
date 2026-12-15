@@ -29,8 +29,11 @@ type NativeCallbackResult struct {
 	ApprovalID        uint
 	Decision          string // approved | rejected
 	ExternalUserID    string
-	Operator          string
-	Note              string
+	// ExternalUserIDs carries every candidate external identifier extracted from
+	// the callback (e.g. DingTalk userId + senderStaffId) for identity mapping.
+	ExternalUserIDs []string
+	Operator        string
+	Note            string
 }
 
 // ParseFeishuNativeCallback verifies and decodes a Feishu interactive card
@@ -120,15 +123,16 @@ func ParseFeishuNativeCallback(cfg ChannelConfig, timestamp, nonce, sig string, 
 	}
 	approvalID := extractUintFromMap(val, "approval_id")
 	decision, _ := val["decision"].(string)
-	extUser := firstNonEmptyStr(msg.Operator.OpenID, msg.Operator.UserID, msg.Event.Operator.OpenID, msg.Event.Operator.UserID, msg.OpenID, msg.UserID)
+	extUsers := uniqueNonEmptyStrings(msg.Operator.OpenID, msg.Operator.UserID, msg.Event.Operator.OpenID, msg.Event.Operator.UserID, msg.OpenID, msg.UserID)
 	if approvalID == 0 || strings.TrimSpace(decision) == "" {
 		return nil, errors.New("missing approval_id or decision in feishu callback")
 	}
 	return &NativeCallbackResult{
-		ApprovalID:     approvalID,
-		Decision:       strings.ToLower(strings.TrimSpace(decision)),
-		ExternalUserID: extUser,
-		Note:           "Approved/Rejected via Feishu card",
+		ApprovalID:      approvalID,
+		Decision:        strings.ToLower(strings.TrimSpace(decision)),
+		ExternalUserID:  firstNonEmptyStr(extUsers...),
+		ExternalUserIDs: extUsers,
+		Note:            "Approved/Rejected via Feishu card",
 	}, nil
 }
 
@@ -237,12 +241,14 @@ func ParseDingTalkNativeCallback(cfg ChannelConfig, timestamp, sign string, rawB
 	if approvalID == 0 || decision == "" {
 		return nil, errors.New("missing approval_id or decision in dingtalk callback")
 	}
+	extUsers := uniqueNonEmptyStrings(body.UserID, body.SenderStaffID)
 	return &NativeCallbackResult{
-		ApprovalID:     approvalID,
-		Decision:       decision,
-		ExternalUserID: firstNonEmptyStr(body.UserID, body.SenderStaffID),
-		Operator:       strings.TrimSpace(body.Operator),
-		Note:           "Approved/Rejected via DingTalk card",
+		ApprovalID:      approvalID,
+		Decision:        decision,
+		ExternalUserID:  firstNonEmptyStr(extUsers...),
+		ExternalUserIDs: extUsers,
+		Operator:        strings.TrimSpace(body.Operator),
+		Note:            "Approved/Rejected via DingTalk card",
 	}, nil
 }
 
@@ -321,12 +327,14 @@ func ParseWeComNativeCallback(cfg ChannelConfig, msgSig, timestamp, nonce string
 	if approvalID == 0 || decision == "" {
 		return nil, errors.New("missing approval_id/EventKey in wecom callback")
 	}
+	extUsers := uniqueNonEmptyStrings(event.FromUserName)
 	return &NativeCallbackResult{
-		ApprovalID:     approvalID,
-		Decision:       decision,
-		ExternalUserID: strings.TrimSpace(event.FromUserName),
-		Operator:       strings.TrimSpace(event.Operator),
-		Note:           "Approved/Rejected via WeCom card",
+		ApprovalID:      approvalID,
+		Decision:        decision,
+		ExternalUserID:  firstNonEmptyStr(extUsers...),
+		ExternalUserIDs: extUsers,
+		Operator:        strings.TrimSpace(event.Operator),
+		Note:            "Approved/Rejected via WeCom card",
 	}, nil
 }
 
@@ -442,4 +450,21 @@ func firstNonEmptyStr(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+func uniqueNonEmptyStrings(vals ...string) []string {
+	out := make([]string, 0, len(vals))
+	seen := make(map[string]struct{}, len(vals))
+	for _, v := range vals {
+		s := strings.TrimSpace(v)
+		if s == "" {
+			continue
+		}
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
 }
